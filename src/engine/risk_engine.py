@@ -16,10 +16,10 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 try:
     from src.engine.evaluator import evaluate_7_cards
-    from src.engine.preflop_tier import get_preflop_tier
+    from src.engine.preflop_tier import canonicalize_hand, get_preflop_tier
 except ImportError:
     from evaluator import evaluate_7_cards
-    from preflop_tier import get_preflop_tier
+    from preflop_tier import canonicalize_hand, get_preflop_tier
 
 def calculate_pot_odds(bet_to_call: float, pot_size: float) -> float:
     return (bet_to_call / (pot_size + bet_to_call)) * 100.0 if (pot_size + bet_to_call) > 0 else 0.0
@@ -194,7 +194,8 @@ def make_decision(
     hero_contribution: Optional[float] = None,
     villain_contribution: Optional[float] = None,
     min_raise_increment: Optional[float] = None,
-    villain_stack: Optional[float] = None
+    villain_stack: Optional[float] = None,
+    hero_position: Optional[str] = None
 ) -> Dict[str, Any]:
     """
     Motor de Risco Multidimensional. Retorna a decisão (FOLD/CHECK/CALL/RAISE/ALL-IN).
@@ -220,11 +221,22 @@ def make_decision(
         if score_cards[0] >= 1: # Pelo menos um par
             has_pair_or_better = True
             
-    # Issue #9: Blueprint Strategy (Camada 1) e Subgame Solving (Camada 2)
+    # Camada 1 (Pré-Flop): OpenSpiel GTO 169-Hand 6-Max Blueprint Strategy
     if state == "PRE_FLOP":
         try:
             from src.engine.blueprint import PreflopBlueprint
-            strategy = PreflopBlueprint.get_strategy(tier, bet_to_call, spr)
+            strategy = PreflopBlueprint.get_strategy(
+                tier,
+                bet_to_call,
+                spr,
+                hero_cards=hero_cards,
+                position=hero_position,
+                pot_size=pot_size,
+                equity=equity,
+                num_opponents=num_opponents,
+                hero_stack=hero_stack,
+                loose_mode=loose_mode,
+            )
             chosen_action = PreflopBlueprint.sample_action(strategy)
             
             action = "FOLD"
@@ -243,7 +255,7 @@ def make_decision(
                     recommended_amount = min(hero_stack, max(bet_to_call * 2.0, base_raise))
                 else:
                     action = "BET"
-                    recommended_amount = min(hero_stack, round(pot_size * pct, 1))
+                    recommended_amount = min(hero_stack, max(1.0, round(pot_size * pct, 1)))
             elif chosen_action == "ALL_IN":
                 action = "ALL-IN"
                 recommended_amount = hero_stack
@@ -259,10 +271,13 @@ def make_decision(
                 display_strategy[disp_a] = display_strategy.get(disp_a, 0.0) + p
 
             strat_str = ", ".join([f"{a}:{p:.2f}" for a, p in display_strategy.items() if p > 0.01])
-            reason = f"Blueprint Strategy (Tier {tier}) [{strat_str}] -> Escolhido: {action}"
+            hand_code = canonicalize_hand(hero_cards) if hero_cards else ""
+            pos_tag = f" | {hero_position}" if hero_position in ("UTG", "MP", "CO", "BTN", "SB", "BB") else ""
+            hand_tag = f"{hand_code}, Tier {tier}{pos_tag}" if hand_code else f"Tier {tier}{pos_tag}"
+            reason = f"Blueprint Strategy (OpenSpiel GTO: {hand_tag}) [{strat_str}] -> Escolhido: {action}"
             
             if action == "FOLD" and ev > 0 and bet_to_call > 0:
-                reason = f"EV marginal ({ev:+.1f}), mas Blueprint (Tier {tier}) indica FOLD por alta variância/rake. [{strat_str}]"
+                reason = f"EV marginal ({ev:+.1f}), mas Blueprint Strategy (OpenSpiel GTO: {hand_tag}) indica FOLD por dominação/variância. [{strat_str}]"
             
             return {
                 "action": action,
@@ -278,11 +293,10 @@ def make_decision(
         except ImportError:
             pass
     else:
-        # PÓS-FLOP: Subgame Solving com CFR+ (Camada 2)
+        # PÓS-FLOP: Subgame Solving de Informação Imperfeita com OpenSpiel DCFR (Camada 2)
         try:
             from src.engine.game_tree import GameNode, GameTreeBuilder
-            from src.engine.cfr_solver import CFRSolver
-            import random
+            from src.engine.cfr_solver import CFRSolver, SubgameRangeProfile
             
             root_node = GameNode(
                 player=0,
@@ -302,6 +316,8 @@ def make_decision(
             root_node = builder.build_tree(root_node)
             if not root_node.children:
                 raise ValueError("Não há sequência de apostas financiável neste contexto.")
+            eff_pot_for_profile = pot_size
+            eff_call_for_profile = bet_to_call
             call_branch = root_node.children.get("CALL")
             if call_branch and call_branch.action_details.get("uncalled_refund"):
                 if num_opponents not in (None, 1):
@@ -311,10 +327,28 @@ def make_decision(
                 eligible_pot = call_branch.pot_size - cost
                 ev = calculate_ev(pot_size=eligible_pot, bet_to_call=cost, equity=equity)
                 pot_odds = calculate_pot_odds(cost, eligible_pot)
+                eff_pot_for_profile = eligible_pot
+                eff_call_for_profile = cost
             
             if hero_cards:
-                solver = CFRSolver()
-                cfr_strategy = solver.solve(root_node, hero_cards, equity, iterations=30)
+                subgame_profile = SubgameRangeProfile.from_context(
+                    equity=equity,
+                    street=state,
+                    pot_size=eff_pot_for_profile,
+                    bet_to_call=eff_call_for_profile,
+                    num_opponents=num_opponents,
+                    outs=outs,
+                    p_tie=p_tie,
+                    texture=texture,
+                )
+                solver = CFRSolver(mode="dcfr")
+                cfr_strategy = solver.solve(
+                    root_node,
+                    hero_cards,
+                    equity,
+                    iterations=30,
+                    subgame_profile=subgame_profile,
+                )
                 
                 if cfr_strategy:
                     # Seleciona a ação com a maior probabilidade (Argmax) para UX consistente
@@ -331,7 +365,7 @@ def make_decision(
                         f"adicional {root_node.children[a].action_details['additional_amount']:.12g})"
                         for a, p in cfr_strategy.items() if p > 0
                     )
-                    reason = f"CFR+ Subgame Solver [{strat_str}] -> Escolhido: {action}"
+                    reason = f"CFR+ Subgame Solver (OpenSpiel DCFR) [{strat_str}] -> Escolhido: {action}"
                     
                     return {
                         "action": action,

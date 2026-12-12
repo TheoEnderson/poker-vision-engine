@@ -852,7 +852,8 @@ class PokerAnalyticsApp:
                 hero_cards=self.hero_cards,
                 board_cards=current_board,
                 outs=outs,
-                draw_name=draw_name
+                draw_name=draw_name,
+                hero_position=self.hero_position
             )
 
             analysis = {
