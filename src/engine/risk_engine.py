@@ -176,6 +176,33 @@ def calculate_decision_score(
     return score
 
 
+def _select_postflop_cfr_action(
+    cfr_strategy: Dict[str, float],
+    equity: float,
+    outs: int = 0,
+) -> str:
+    """
+    Seleciona a ação pós-flop do equilíbrio DCFR corrigindo o viés de fatiamento de tamanhos
+    (1 ramo CHECK/CALL vs até 4 ramos BET_25/BET_50/BET_100/ALL_IN).
+    Para mãos de valor ou semi-blefes fortes (equity >= 42% ou outs >= 8), agrega a massa
+    da família agressiva antes de escolher o melhor tamanho dentro dela.
+    """
+    best_action = max(cfr_strategy.items(), key=lambda x: x[1])[0]
+    if best_action not in ("FOLD", "CALL"):
+        return best_action
+
+    p_passive_best = max(cfr_strategy.get("FOLD", 0.0), cfr_strategy.get("CALL", 0.0))
+    aggr_items = [(a, p) for a, p in cfr_strategy.items() if a not in ("FOLD", "CALL")]
+    if not aggr_items:
+        return best_action
+
+    p_aggr = math.fsum(p for _, p in aggr_items)
+    if (equity >= 42.0 or outs >= 8) and p_aggr >= 0.58 and p_aggr > p_passive_best:
+        return max(aggr_items, key=lambda x: x[1])[0]
+
+    return best_action
+
+
 def make_decision(
     p_win: float,
     p_lose: float,
@@ -351,8 +378,8 @@ def make_decision(
                 )
                 
                 if cfr_strategy:
-                    # Seleciona a ação com a maior probabilidade (Argmax) para UX consistente
-                    chosen_action = max(cfr_strategy.items(), key=lambda x: x[1])[0]
+                    # Seleciona a ação corrigindo viés de divisão de tamanhos (família vs sizing)
+                    chosen_action = _select_postflop_cfr_action(cfr_strategy, equity=equity, outs=outs)
                     
                     if any(a not in root_node.children for a in cfr_strategy):
                         raise ValueError("Solver retornou ação sem ramo financeiro avaliado.")

@@ -251,14 +251,14 @@ def get_preflop_tier(hero_cards: List[str]) -> int:
         return 3  # A2s-A9s
     if not suited and v1 == 14 and v2 <= 9 and v2 >= 7:
         return 3  # A7o-A9o
-    if v1 == 13 and v2 == 11:
-        return 3  # KJs, KJo
-    if suited and v1 == 13 and v2 <= 10:
-        return 3  # K2s-KTs
-    if v1 == 12 and v2 == 11:
-        return 3  # QJs, QJo
-    if suited and v1 == 12 and v2 <= 10:
-        return 3  # Q2s-QTs
+    if v1 == 13 and v2 in (10, 11):
+        return 3  # KJs, KJo, KTs, KTo (broadways)
+    if suited and v1 == 13 and v2 <= 9:
+        return 3  # K2s-K9s
+    if v1 == 12 and v2 in (10, 11):
+        return 3  # QJs, QJo, QTs, QTo (broadways)
+    if suited and v1 == 12 and v2 <= 9:
+        return 3  # Q2s-Q9s
     if suited and v1 == v2 + 1 and v1 >= 5:
         return 3  # Conectores suited (54s+)
     if not suited and v1 == v2 + 1 and v1 >= 9:

@@ -119,9 +119,28 @@ class SubgameRangeProfile:
                 equity_matrix=tuple([flat_row] * k),
             )
 
-        # 1. Prior Bayesiano do Vilão (w1)
-        n_eff = 1.0 + 0.55 * (n_opp - 1)
-        raw_v = [q ** (n_eff - 1.0) for q in quantiles]
+        # 1. Pirâmide combinatória real de NLHE pós-flop (um jogador isolado):
+        # Muito mais combinações erram o board / fazem par fraco do que trincas/monstros.
+        base_h = (0.38, 0.24, 0.16, 0.11, 0.07, 0.04)
+        k = len(base_h)
+        cdf = []
+        acc = 0.0
+        for w in base_h:
+            acc += w
+            cdf.append(acc)
+        quantiles = tuple(
+            (0.0 if i == 0 else cdf[i - 1]) + 0.5 * base_h[i]
+            for i in range(k)
+        )
+        hero_priors = base_h
+
+        # 2. Prior Bayesiano do Campo Adversário (w1):
+        # Estatística de ordem exata do melhor oponente dentre N jogadores: F0(k)^N - F0(k-1)^N.
+        # Assim, P(melhor oponente foldar) == P(TODOS os N oponentes foldarem)!
+        raw_v = [
+            (cdf[i] ** n_opp) - ((0.0 if i == 0 else cdf[i - 1]) ** n_opp)
+            for i in range(k)
+        ]
 
         if bet_to_call > 0 and pot_size > 0:
             pot_odds_frac = bet_to_call / (pot_size + bet_to_call)
@@ -129,41 +148,46 @@ class SubgameRangeProfile:
             polarized = []
             for idx, (q, base_w) in enumerate(zip(quantiles, raw_v)):
                 if idx == 0:
-                    bluff_factor = pot_odds_frac / (1.0 + 0.5 * (n_opp - 1))
-                    polarized.append(base_w * (0.55 + 1.4 * bluff_factor))
+                    bluff_factor = pot_odds_frac / (1.0 + 0.75 * (n_opp - 1))
+                    polarized.append(base_w * (0.25 + 0.90 * bluff_factor))
                 elif idx in (1, 2):
-                    polarized.append(base_w * max(0.25, 0.85 - 0.30 * bet_pressure))
+                    polarized.append(base_w * max(0.15, 0.65 - 0.25 * bet_pressure))
                 else:
-                    polarized.append(base_w * (1.0 + 0.65 * bet_pressure * (q ** 2)))
+                    polarized.append(base_w * (1.15 + 0.75 * bet_pressure * (q ** 2)))
             raw_v = polarized
 
         v_sum = math.fsum(raw_v)
         villain_priors = tuple(w / v_sum for w in raw_v)
 
-        # 2. Prior crível do Hero (w0) e ancoragem exata da mão real em `hero_bucket`
-        hero_bucket = min(range(k), key=lambda i: abs(quantiles[i] - e_hero))
-        target_equities = list(quantiles)
+        # 3. Equidade natural simétrica de cada bucket do Hero contra N oponentes:
+        # Evita atribuir equidade de Heads-Up (63%..94%) aos buckets hipotéticos do Hero em potes multiway!
+        v_cdf_prev = 0.0
+        natural_eqs: List[float] = []
+        within_bucket_share = 1.0 / (n_opp + 1.0)
+        for i in range(k):
+            nat = v_cdf_prev + within_bucket_share * villain_priors[i]
+            natural_eqs.append(min(0.98, max(0.01, nat)))
+            v_cdf_prev += villain_priors[i]
+
+        hero_bucket = min(range(k), key=lambda i: abs(natural_eqs[i] - e_hero))
+        target_equities = list(natural_eqs)
         target_equities[hero_bucket] = e_hero
 
-        eps = 0.03
+        eps = 0.015
         for i in range(hero_bucket - 1, -1, -1):
-            target_equities[i] = max(0.01 * (i + 1), min(target_equities[i], target_equities[i + 1] - eps))
+            target_equities[i] = max(0.005 * (i + 1), min(target_equities[i], target_equities[i + 1] - eps))
         for i in range(hero_bucket + 1, k):
-            target_equities[i] = min(1.0 - 0.01 * (k - i), max(target_equities[i], target_equities[i - 1] + eps))
+            target_equities[i] = min(1.0 - 0.005 * (k - i), max(target_equities[i], target_equities[i - 1] + eps))
 
-        base_h = [0.15, 0.18, 0.22, 0.20, 0.15, 0.10]
-        h_sum = math.fsum(base_h)
-        hero_priors = tuple(w / h_sum for w in base_h)
-
-        # 3. Temperatura de realização de equity por street e draws (outs / textura)
+        # 4. Temperatura de realização de equity por street e draws (outs / textura)
         street_upper = (street or "FLOP").upper()
-        wet_bonus = 0.03 if (texture and not texture.get("dry", True)) else 0.0
+        wet_bonus = 0.025 if (texture and not texture.get("dry", True)) else 0.0
         if street_upper == "RIVER":
             base_tau = 0.085
         elif street_upper == "TURN":
             base_tau = 0.14 + 0.008 * max(0, int(outs)) + wet_bonus
         else:  # FLOP
-            base_tau = 0.19 + 0.010 * max(0, int(outs)) + wet_bonus
+            base_tau = 0.18 + 0.010 * max(0, int(outs)) + wet_bonus
 
         rows: List[Tuple[float, ...]] = []
         for b0 in range(k):

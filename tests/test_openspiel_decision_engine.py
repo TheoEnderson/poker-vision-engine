@@ -28,8 +28,9 @@ from src.engine.preflop_tier import (
     HAND_169_PERCENTILE,
     canonicalize_hand,
     get_hand_playability_score,
+    get_preflop_tier,
 )
-from src.engine.risk_engine import make_decision
+from src.engine.risk_engine import _select_postflop_cfr_action, make_decision
 from src.engine.train_blueprint import train_openspiel_blueprint
 
 
@@ -219,6 +220,88 @@ class TestPreflop169And6MaxGTO(unittest.TestCase):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertIn(res["action"], ("CALL", "RAISE"))
         self.assertLess(elapsed_ms, 80.0)
+
+
+class TestRealLiveSessionRegressions(unittest.TestCase):
+    """Regressões extraídas diretamente da sessão real jogada em modo --live (blinds 25/50)."""
+
+    def test_multiway_weak_pair_facing_bet_folds_instead_of_check_raise_bluffing(self):
+        # Mão 1 Flop: 10c 4h em Kd 10h 5c (3 oponentes), Pote 400, Call 100, Equity 13.34%
+        res = make_decision(
+            p_win=12.30, p_lose=85.56, p_tie=2.14, equity=13.34,
+            pot_size=400.0, bet_to_call=100.0, hero_stack=6200.0,
+            state="FLOP", hero_cards=["10c", "4h"], board_cards=["Kd", "10h", "5c"],
+            num_opponents=3, hero_position="BB",
+        )
+        self.assertEqual(res["action"], "FOLD")
+
+    def test_multiway_missed_flops_and_turns_check_instead_of_spew_bluffing(self):
+        # Mão 3 Flop: Ah 8h em 10s 5s 10d (3 oponentes, 5.87% equity) -> CHECK
+        m3 = make_decision(
+            p_win=5.04, p_lose=93.11, p_tie=1.85, equity=5.87,
+            pot_size=200.0, bet_to_call=0.0, hero_stack=6025.0,
+            state="FLOP", hero_cards=["Ah", "8h"], board_cards=["10s", "5s", "10d"],
+            num_opponents=3, hero_position="BTN",
+        )
+        self.assertEqual(m3["action"], "CHECK")
+
+        # Mão 4 Flop: 2h 2c em 8c 8h Ad (4 oponentes, 6.23% equity) -> CHECK
+        m4 = make_decision(
+            p_win=6.17, p_lose=93.55, p_tie=0.28, equity=6.23,
+            pot_size=300.0, bet_to_call=0.0, hero_stack=6210.0,
+            state="FLOP", hero_cards=["2h", "2c"], board_cards=["8c", "8h", "Ad"],
+            num_opponents=4, hero_position="UTG",
+        )
+        self.assertEqual(m4["action"], "CHECK")
+
+        # Mão 10 Turn: 6d Ad em Ks 3c 8c 10c (3 oponentes, 0.70% equity) -> CHECK
+        m10 = make_decision(
+            p_win=0.69, p_lose=99.28, p_tie=0.03, equity=0.70,
+            pot_size=200.0, bet_to_call=0.0, hero_stack=5860.0,
+            state="TURN", hero_cards=["6d", "Ad"], board_cards=["Ks", "3c", "8c", "10c"],
+            num_opponents=3, hero_position="BTN",
+        )
+        self.assertEqual(m10["action"], "CHECK")
+
+    def test_kto_and_qto_classified_as_broadway_tier3_and_complete_sb_limp(self):
+        self.assertEqual(get_preflop_tier(["10d", "Kc"]), 3)
+        self.assertEqual(get_preflop_tier(["10s", "Qh"]), 3)
+        # Mão 2 Pré-Flop: 10d Kc no SB completando 25 fichas num pote de 125 (EV +21.83) -> CALL
+        m2 = make_decision(
+            p_win=29.63, p_lose=66.98, p_tie=3.39, equity=31.22,
+            pot_size=125.0, bet_to_call=25.0, hero_stack=6075.0,
+            state="PRE_FLOP", hero_cards=["10d", "Kc"], board_cards=[],
+            num_opponents=2, hero_position="SB",
+        )
+        self.assertEqual(m2["action"], "CALL")
+        self.assertEqual(m2["recommended_amount"], 25.0)
+
+    def test_two_pair_value_bets_turn_and_folds_when_counterfeited_on_river(self):
+        # Mão 8 Turn: 3s 9d em 5c 9c 6h 3c (Dois Pares, 51.33% equity) -> BET
+        turn_res = make_decision(
+            p_win=51.33, p_lose=48.66, p_tie=0.01, equity=51.33,
+            pot_size=150.0, bet_to_call=0.0, hero_stack=5985.0,
+            state="TURN", hero_cards=["3s", "9d"], board_cards=["5c", "9c", "6h", "3c"],
+            num_opponents=2, hero_position="UTG",
+        )
+        self.assertEqual(turn_res["action"], "BET")
+
+        # Mão 8 River: 6d dobra a mesa e falsifica o par de 3 (20.87% equity vs bet de 250) -> FOLD
+        river_res = make_decision(
+            p_win=20.83, p_lose=79.10, p_tie=0.07, equity=20.87,
+            pot_size=500.0, bet_to_call=250.0, hero_stack=5935.0,
+            state="RIVER", hero_cards=["3s", "9d"], board_cards=["5c", "9c", "6h", "3c", "6d"],
+            num_opponents=1, hero_position="UTG",
+        )
+        self.assertEqual(river_res["action"], "FOLD")
+
+    def test_action_family_aggregation_prevents_value_bet_splitting_bias(self):
+        split_value = {"CALL": 0.36, "BET_25": 0.25, "BET_50": 0.23, "BET_100": 0.16}
+        # Com mão de valor (55% equity) ou flush draw (9 outs), BET total = 64% > 58% vence CHECK (36%)
+        self.assertEqual(_select_postflop_cfr_action(split_value, equity=55.0, outs=0), "BET_25")
+        self.assertEqual(_select_postflop_cfr_action(split_value, equity=32.0, outs=9), "BET_25")
+        # Com ar sem draw (10% equity, 0 outs), não soma ruído residual dos 4 tamanhos contra CHECK
+        self.assertEqual(_select_postflop_cfr_action(split_value, equity=10.0, outs=0), "CALL")
 
 
 if __name__ == "__main__":
