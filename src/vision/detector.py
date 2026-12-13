@@ -327,12 +327,20 @@ def detect_board(
 
     height, width = board.shape[:2]
 
-    # Recorta uma região ampla que engloba o board independentemente de variações de scroll
-    if width > 600 and height > 400:
+    # Recorta a região central do board comunitário, mantendo ampla margem
+    # para variações de janela/barra do navegador, mas excluindo os avatares
+    # laterais da mesa 6-max (ex.: Assento 5 à esquerda em x<=515 e Assento 2 à direita em x>=1400).
+    if board_coords is not None:
+        bt = max(0, int(board_coords.get("top", 350)))
+        bl = max(0, int(board_coords.get("left", 600)))
+        bh = min(height - bt, int(board_coords.get("height", 260)))
+        bw = min(width - bl, int(board_coords.get("width", 720)))
+        board_roi = board[bt : bt + bh, bl : bl + bw]
+    elif width > 600 and height > 400:
         bt = max(0, 350)
-        bl = max(0, 450)
-        bh = min(height - bt, 350)
-        bw = min(width - bl, 1000)
+        bl = max(0, 600)
+        bh = min(height - bt, 260)
+        bw = min(width - bl, 720)
         board_roi = board[bt : bt + bh, bl : bl + bw]
     else:
         board_roi = board
@@ -349,9 +357,10 @@ def detect_board(
         area = cv2.contourArea(c)
         cbx, cby, cbw, cbh = cv2.boundingRect(c)
         if 2000 < area < 15000 and 40 < cbw < 150 and 50 < cbh < 150:
-            # Elimina componentes muito curtos e largos ou altos e finos que não parecem cartas
+            # Cartas do board são retângulos preenchidos (~95-98%); avatares circulares têm fill <= 81%.
             ratio = cbh / float(cbw)
-            if 0.8 < ratio < 1.8:
+            fill_ratio = area / float(max(1, cbw * cbh))
+            if 0.8 < ratio < 1.8 and fill_ratio >= 0.86:
                 candidates.append((cbx, cby, cbw, cbh))
 
     candidates.sort(key=lambda b: b[0])
@@ -370,11 +379,14 @@ def detect_board(
         glyph_mask = binarize_corner(corner)
 
         rank_region = glyph_mask[:36, :]
-        suit_region = glyph_mask[20:, :]
+        # Restringe a coluna do naipe a ~34% da largura da carta para não capturar
+        # a túnica vermelha/dourada das figuras pretas (ex.: Valete de Espadas Js -> Jd).
+        suit_w = max(1, min(corner_w, int(round(cbw * 0.34))))
+        suit_region = glyph_mask[20:, :suit_w]
 
         best_rank, best_rank_score = match_glyph_multiscale(rank_region, ranks)
 
-        candidate_suits = filter_suits_by_color(corner[20:, :], suits)
+        candidate_suits = filter_suits_by_color(corner[20:, :suit_w], suits)
         best_suit, best_suit_score = match_glyph_multiscale(suit_region, candidate_suits)
 
         rank_ok = (best_rank is not None) and (best_rank_score >= threshold)
@@ -521,7 +533,16 @@ def find_and_detect_hero_cards(
             continue
         if area > 1500:
             diagnostics["contours"].append(dict(box=[cbx, cby, cbw, cbh], area=area))
-        if area > 1500 and 40 < cbw < 250 and (cbh >= 120 or cbw >= 120):
+        fill_ratio = area / float(max(1, cbw * cbh))
+        if (
+            area > 1500
+            and 40 < cbw < 250
+            and (
+                cbh >= 120
+                or cbw >= 120
+                or ((cbw >= 88 or cbh >= 70) and fill_ratio < 0.75)
+            )
+        ):
             # Nas capturas reais, a borda estreita do avatar une-se à carta.
             # A abertura 5x5 separa essa borda (3x3 não basta) SOMENTE da
             # máscara de localização; os pixels usados na classificação são

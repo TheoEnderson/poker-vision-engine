@@ -66,6 +66,37 @@ class TestHeroAvatarRegression(unittest.TestCase):
         self.assertEqual(detector.find_and_detect_hero_cards(real_hero_frame("hero_4h_9d"), verbose=False,
                                                           save_unknown=False, hero_coords_hint=hint), ["4h", "9d"])
 
+    def test_shrinking_partial_timer_arc_under_120px_still_separates_from_hero_card(self):
+        # Quando o cronômetro diminui pela metade, o arco branco do avatar conectado à 1ª carta
+        # pode ter largura < 120 e altura < 120 (ex.: ~100x85 px, fill < 0.75).
+        frame = real_hero_frame("hero_avatar_4c_7c")
+        # Mascara a parte inferior e esquerda do arco do avatar para deixá-lo < 120x120
+        frame[505:565, 1395:1500] = (40, 110, 40)
+        frame[412:565, 1395:1440] = (40, 110, 40)
+        diagnostics = {}
+        cards = detector.find_and_detect_hero_cards(
+            frame, verbose=False, save_unknown=False, diagnostics=diagnostics
+        )
+        self.assertEqual(cards, ["4c", "7c"])
+        self.assertTrue(diagnostics.get("separated_cards"))
+
+    def test_white_circular_opponent_avatar_on_left_seat_never_pollutes_board_detection(self):
+        # Reproduz o avatar branco circular no Assento 5 (x=441..512, y=463..549, ex.: jogador 'goulran')
+        # que antes invadia bl=450 do detect_board gerando Slot 1 = 'Desconhecida'.
+        frame = np.full((1080, 1920, 3), (40, 110, 40), np.uint8)
+        cv2.circle(frame, (476, 506), 36, (235, 235, 235), -1)
+        self.assertEqual(
+            detector.detect_board(frame, verbose=False, save_unknown=False),
+            ["Vazio", "Vazio", "Vazio", "Vazio", "Vazio"],
+        )
+
+    def test_jack_of_spades_red_tunic_on_board_is_not_misclassified_as_diamond(self):
+        from src.config import SAMPLES_DIR
+        par6 = SAMPLES_DIR / "mesa_par_de_6.png"
+        if par6.exists():
+            board = detector.detect_board(par6, verbose=False, save_unknown=False)
+            self.assertEqual(board, ["7s", "Js", "4d", "3d", "Vazio"])
+
 
 if __name__ == "__main__":
     unittest.main()
