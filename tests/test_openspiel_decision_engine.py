@@ -303,6 +303,212 @@ class TestRealLiveSessionRegressions(unittest.TestCase):
         # Com ar sem draw (10% equity, 0 outs), não soma ruído residual dos 4 tamanhos contra CHECK
         self.assertEqual(_select_postflop_cfr_action(split_value, equity=10.0, outs=0), "CALL")
 
+    def test_dead_air_multiway_turn_checks_instead_of_micro_bluffing(self):
+        # Sessão 1 Mão 10: Jc 4d em Ac 5c 10h 6h (2 oponentes, 0.78% equity, 0 outs) -> CHECK
+        res = make_decision(
+            p_win=0.78, p_lose=99.22, p_tie=0.0, equity=0.78,
+            pot_size=150.0, bet_to_call=0.0, hero_stack=5675.0,
+            state="TURN", hero_cards=["Jc", "4d"], board_cards=["Ac", "5c", "10h", "6h"],
+            num_opponents=2, outs=0, hero_position="BB",
+        )
+        self.assertEqual(res["action"], "CHECK")
+        self.assertEqual(res["recommended_amount"], 0.0)
+
+    def test_overpair_controls_pot_facing_turn_raise_on_wet_3flush_straight_board(self):
+        # Sessão 2 Mão 15: Qh Qd em 8c 2h 6h 5h enfrentando raise (Pote 1963, Call 493, Equity 65.20%) -> CALL
+        res = make_decision(
+            p_win=64.76, p_lose=34.36, p_tie=0.88, equity=65.20,
+            pot_size=1963.0, bet_to_call=493.0, hero_stack=2210.0,
+            state="TURN", hero_cards=["Qh", "Qd"], board_cards=["8c", "2h", "6h", "5h"],
+            num_opponents=1, outs=9, hero_position="BTN",
+        )
+        self.assertEqual(res["action"], "CALL")
+        self.assertEqual(res["recommended_amount"], 493.0)
+
+    def test_multiway_cheap_flop_probe_defends_good_pairs_with_positive_ev(self):
+        # Sessão 1 Mão 5: 10d 8s em 9c 9s 10c (Top Pair + Gutshot, 23.26% equity vs 20% pot odds, EV +8.15) -> CALL
+        tp_gs = make_decision(
+            p_win=22.90, p_lose=76.28, p_tie=0.82, equity=23.26,
+            pot_size=200.0, bet_to_call=50.0, hero_stack=6100.0,
+            state="FLOP", hero_cards=["10d", "8s"], board_cards=["9c", "9s", "10c"],
+            num_opponents=2, outs=4, hero_position="BTN",
+        )
+        self.assertEqual(tp_gs["action"], "CALL")
+        self.assertEqual(tp_gs["recommended_amount"], 50.0)
+
+        # Sessão 1 Mão 7: 9c Kh em 8s Qh 9h (Middle Pair + K kicker, 27.98% equity vs 20% pot odds, EV +19.95) -> CALL
+        mp_k = make_decision(
+            p_win=27.85, p_lose=71.88, p_tie=0.27, equity=27.98,
+            pot_size=200.0, bet_to_call=50.0, hero_stack=6068.0,
+            state="FLOP", hero_cards=["9c", "Kh"], board_cards=["8s", "Qh", "9h"],
+            num_opponents=2, outs=5, hero_position="CO",
+        )
+        self.assertEqual(mp_k["action"], "CALL")
+        self.assertEqual(mp_k["recommended_amount"], 50.0)
+
+
+class TestTrackedOpponentAllInAndSiteShortcuts(unittest.TestCase):
+    """Valida a resolução segura de ALL-IN adversário > stack do Hero e atalhos rápidos do site."""
+
+    def test_tracked_river_overbet_all_in_discounts_uncalled_excess_and_validates_fold(self):
+        # Reproduz exatamente Sessão 2 Mão 7d 10d:
+        # Turn fechado em Pote=40, Call=0, Stack=1515 -> River Pote=4495, botões [FOLD, ALL-IN 1515]
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from main import PokerAnalyticsApp
+        from src.ocr.ocr_reader import parse_action_button_text
+
+        app = PokerAnalyticsApp(
+            hero_cards=["7d", "10d"],
+            hero_stack=1515.0,
+            num_opponents=2,
+            iterations=200,
+            auto_detect_hero=False,
+        )
+        check_ctx = parse_action_button_text("PASSO APOSTO")
+        with redirect_stdout(io.StringIO()):
+            app.process_cards(["10c", "Qd", "4s", "Jc", "Vazio"], pot_size=40.0, bet_to_call=0.0,
+                              show_dashboard=False, action_context=check_ctx)
+
+        shove_ctx = parse_action_button_text("FOLD ALL-IN 1515")
+        out = io.StringIO()
+        with patch("main.calculate_equity", return_value=(4.8, 0.4, 94.8, 5.0, 0.01)), redirect_stdout(out):
+            res = app.process_cards(["10c", "Qd", "4s", "Jc", "Ac"], pot_size=4495.0,
+                                    bet_to_call=shove_ctx["bet_to_call"], show_dashboard=True,
+                                    action_context=shove_ctx)
+            cached = app.process_cards(["10c", "Qd", "4s", "Jc", "Ac"], pot_size=4495.0,
+                                       bet_to_call=shove_ctx["bet_to_call"], show_dashboard=False,
+                                       action_context=shove_ctx)
+
+        self.assertIs(res, cached)
+        self.assertTrue(res["recalculated"])
+        self.assertTrue(res["action_available"])
+        self.assertEqual(res["action"], "FOLD")
+        self.assertAlmostEqual(res["pot_size"], 1555.0)
+        self.assertAlmostEqual(res["uncalled_excess"], 2940.0)
+        self.assertAlmostEqual(res["pot_odds"], (1515.0 / 3070.0) * 100.0, places=2)
+        rendered = out.getvalue()
+        self.assertIn("Nota All-In", rendered)
+        self.assertIn("2940.0", rendered)
+        self.assertIn("COMO JOGAR NO SITE: Clicar em [ FOLD / DESISTIR ]", rendered)
+
+    def test_tracked_flop_overbet_all_in_validates_profitable_call_all_in(self):
+        # Reproduz exatamente Sessão 2 Mão Qs 2s:
+        # Pré-flop Pote=50, Call=0, Stack=1618 -> Flop [Qd, Jh, 8d], Pote=1765, 1 oponente, [FOLD, ALL-IN 1618]
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from main import PokerAnalyticsApp
+        from src.ocr.ocr_reader import parse_action_button_text
+
+        app = PokerAnalyticsApp(
+            hero_cards=["Qs", "2s"],
+            hero_stack=1618.0,
+            num_opponents=1,
+            iterations=200,
+            auto_detect_hero=False,
+        )
+        check_ctx = parse_action_button_text("CHECK BET")
+        with redirect_stdout(io.StringIO()):
+            app.process_cards(["Vazio"] * 5, pot_size=50.0, bet_to_call=0.0,
+                              show_dashboard=False, action_context=check_ctx)
+
+        shove_ctx = parse_action_button_text("FOLD ALL-IN 1618")
+        out = io.StringIO()
+        with patch("main.calculate_equity", return_value=(66.0, 1.0, 33.0, 66.5, 0.01)), redirect_stdout(out):
+            res = app.process_cards(["Qd", "Jh", "8d", "Vazio", "Vazio"], pot_size=1765.0,
+                                    bet_to_call=shove_ctx["bet_to_call"], show_dashboard=True,
+                                    action_context=shove_ctx)
+
+        self.assertTrue(res["recalculated"])
+        self.assertTrue(res["action_available"])
+        self.assertTrue(res["call_is_all_in"])
+        self.assertEqual(res["action"], "CALL")
+        self.assertAlmostEqual(res["recommended_amount"], 1618.0)
+        self.assertAlmostEqual(res["pot_size"], 1668.0)
+        self.assertAlmostEqual(res["uncalled_excess"], 97.0)
+        rendered = out.getvalue()
+        self.assertIn("CALL ALL-IN", rendered)
+        self.assertIn("COMO JOGAR NO SITE: Clicar em [ ALL-IN 1618 ]", rendered)
+
+    def test_ambiguous_multiway_side_pot_stays_informative_without_false_call_validation(self):
+        # Pote anterior 40, 2 oponentes, pote bruto 4495, stack 1515 -> pot odds entre 33.04% e 49.35%.
+        # Com equity intermediária (41%), não valida CALL sem side pot observado; mantém análise informativa.
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from main import PokerAnalyticsApp
+        from src.ocr.ocr_reader import parse_action_button_text
+
+        app = PokerAnalyticsApp(
+            hero_cards=["Ah", "Kd"],
+            hero_stack=1515.0,
+            num_opponents=2,
+            iterations=200,
+            auto_detect_hero=False,
+        )
+        check_ctx = parse_action_button_text("CHECK BET")
+        with redirect_stdout(io.StringIO()):
+            app.process_cards(["10c", "Qd", "4s", "Jc", "Vazio"], pot_size=40.0, bet_to_call=0.0,
+                              show_dashboard=False, action_context=check_ctx)
+
+        shove_ctx = parse_action_button_text("FOLD ALL-IN 1515")
+        out = io.StringIO()
+        with patch("main.calculate_equity", return_value=(41.0, 0.0, 59.0, 41.0, 0.01)), redirect_stdout(out):
+            res = app.process_cards(["10c", "Qd", "4s", "Jc", "Ac"], pot_size=4495.0,
+                                    bet_to_call=None, show_dashboard=True, action_context=shove_ctx)
+
+        self.assertTrue(res["recalculated"])
+        self.assertFalse(res["action_available"])
+        self.assertEqual(res["action"], "FOLD")
+        self.assertIn("ANÁLISE INFORMATIVA", out.getvalue())
+
+    def test_reset_hand_clears_baseline_so_new_untracked_all_in_remains_suspended(self):
+        import io
+        from contextlib import redirect_stdout
+        from main import PokerAnalyticsApp
+        from src.ocr.ocr_reader import parse_action_button_text
+
+        app = PokerAnalyticsApp(
+            hero_cards=["As", "Ad"],
+            hero_stack=1200.0,
+            num_opponents=1,
+            iterations=100,
+            auto_detect_hero=False,
+        )
+        with redirect_stdout(io.StringIO()):
+            app.process_cards(["Vazio"] * 5, pot_size=30.0, bet_to_call=0.0,
+                              show_dashboard=False, action_context=parse_action_button_text("CHECK BET"))
+            app.reset_hand(hero_cards=["Ks", "Kd"], reason="Nova mão")
+            shove_ctx = parse_action_button_text("FOLD ALL-IN 1200")
+            res = app.process_cards(["Vazio"] * 5, pot_size=2500.0, bet_to_call=None,
+                                    show_dashboard=False, action_context=shove_ctx)
+        self.assertFalse(res.get("financial_valid", True))
+        self.assertEqual(res.get("financial_status"), "UNSUPPORTED_ALL_IN")
+
+    def test_replay_poker_quick_button_shortcuts_map_half_pot_pot_and_max(self):
+        from main import PokerAnalyticsApp
+
+        half_bet = PokerAnalyticsApp._build_site_shortcut_guide({
+            "action": "BET", "recommended_amount": 50.0, "pot_size": 100.0,
+            "bet_to_call": 0.0, "hero_stack": 1000.0, "selected_action": "BET_50",
+        })
+        self.assertIn("[ 1/2 POTE ]", half_bet[0])
+
+        pot_raise = PokerAnalyticsApp._build_site_shortcut_guide({
+            "action": "RAISE", "recommended_amount": 350.0, "pot_size": 250.0,
+            "bet_to_call": 100.0, "hero_stack": 2000.0, "selected_action": "BET_100",
+        })
+        self.assertIn("[ POTE ]", pot_raise[0])
+        self.assertIn("Paga 100 + sobe +250 = ~350", pot_raise[1])
+
+        max_shove = PokerAnalyticsApp._build_site_shortcut_guide({
+            "action": "ALL-IN", "recommended_amount": 1335.0, "pot_size": 360.0,
+            "bet_to_call": 0.0, "hero_stack": 1335.0, "selected_action": "ALL_IN",
+        })
+        self.assertIn("[ MÁXIMO ]", max_shove[0])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,7 @@ from src.engine import (
     make_decision,
 )
 from src.engine.dataset_logger import DatasetLogger
+from src.engine.risk_engine import calculate_ev, calculate_pot_odds
 from src.ocr import (
     detect_turn_and_bet_to_call,
     extract_hand_identity,
@@ -132,6 +133,10 @@ class PokerAnalyticsApp:
         self._new_hand_candidate = None
         self._new_hand_candidate_count = 0
         self.last_hand_observation: Optional[Dict[str, Any]] = None
+        self._last_confirmed_pot: Optional[float] = None
+        self._last_confirmed_stack: Optional[float] = None
+        self._last_confirmed_state: Optional[HandState] = None
+        self._min_waiting_pot_by_street: Dict[str, float] = {}
         
         from src.engine.range_model import OpponentModel
         from src.engine.evaluator import FULL_DECK
@@ -169,6 +174,10 @@ class PokerAnalyticsApp:
         self._position_candidate = None
         self._position_candidate_count = 0
         self._position_basis = None
+        self._last_confirmed_pot = None
+        self._last_confirmed_stack = None
+        self._last_confirmed_state = None
+        self._min_waiting_pot_by_street = {}
 
     def reset_hand(self, hero_cards: Optional[List[str]] = None, reason: str = "Reset de mão"):
         """Reset explícito; hero_cards só deve conter cartas adquiridas para a nova mão."""
@@ -288,6 +297,17 @@ class PokerAnalyticsApp:
                         board_observado_sem_hero=list(getattr(self, "_away_board_witness", None) or []))
 
         def report(status, reason):
+            if (status in ("CURRENT", "NEW_HAND") and waiting
+                    and _valid_chip_amount(pot) and pot > 0):
+                st_val = self.state_machine.current_state.value
+                if st_val != "WAITING_HAND":
+                    wait_pots = getattr(self, "_min_waiting_pot_by_street", None)
+                    if wait_pots is None:
+                        wait_pots = {}
+                        self._min_waiting_pot_by_street = wait_pots
+                    prev_min = wait_pots.get(st_val)
+                    if prev_min is None or pot < prev_min:
+                        wait_pots[st_val] = float(pot)
             if (status in ("CURRENT", "NEW_HAND") and position and dealer_diagnostics
                     and dealer_diagnostics.get("validated") is True):
                 self._position_basis = dealer_diagnostics.get("position_basis")
@@ -524,10 +544,107 @@ class PokerAnalyticsApp:
             detected_cards, actual_pot, actual_bet, show_dashboard, action_context=turn_info
         )
 
+    def _resolve_tracked_all_in(
+        self,
+        pot: Optional[float],
+        current_state: HandState,
+        current_board: List[str],
+        has_valid_hero: bool,
+        context: Optional[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Resolve [FOLD, ALL-IN X] quando um adversário dá all-in cobrindo o stack do Hero
+        e o PAE possui baseline financeiro confirmado anteriormente na MESMA mão
+        (street anterior confirmada ou pote pré-shove menor confirmado na mesma street).
+
+        Desconta o excesso não coberto do adversário que aparece somado no POT_ROI do
+        Replay Poker. Se não houver baseline confirmado na mão atual (ex: captura isolada),
+        retorna None para manter a suspensão estrita de segurança financeira.
+        """
+        if not context or context.get("action_type") != "ALL-IN":
+            return None
+        if context.get("available_actions") != ["FOLD", "ALL-IN"]:
+            return None
+        if not has_valid_hero or current_state == HandState.WAITING_HAND:
+            return None
+        if current_state in (HandState.FLOP, HandState.TURN, HandState.RIVER) and len(current_board) < 3:
+            return None
+        if not _valid_chip_amount(self.hero_stack) or self.hero_stack <= 0:
+            return None
+        if not _valid_chip_amount(pot) or pot <= 0:
+            return None
+        displayed = context.get("all_in_displayed_amount")
+        if not _valid_chip_amount(displayed) or displayed < self.hero_stack - 1e-6:
+            return None
+
+        eff_call = float(self.hero_stack)
+        hero_cap = float(displayed)
+        hero_contrib = max(0.0, hero_cap - eff_call)
+
+        p_closed: Optional[float] = None
+        baseline_source: Optional[str] = None
+
+        last_conf_pot = getattr(self, "_last_confirmed_pot", None)
+        last_conf_state = getattr(self, "_last_confirmed_state", None)
+        last_conf_stack = getattr(self, "_last_confirmed_stack", None)
+
+        if (
+            last_conf_pot is not None
+            and last_conf_state is not None
+            and last_conf_stack is not None
+        ):
+            if last_conf_state != current_state:
+                stack_drop = float(last_conf_stack) - eff_call
+                if stack_drop >= hero_contrib - 1e-6:
+                    prior_street_add = max(0.0, stack_drop - hero_contrib)
+                    p_closed = float(last_conf_pot) + prior_street_add
+                    baseline_source = "previous_street"
+            elif float(pot) > float(last_conf_pot) + 1e-6:
+                p_closed = float(last_conf_pot)
+                baseline_source = "same_street_turn"
+
+        if p_closed is None:
+            wait_pots = getattr(self, "_min_waiting_pot_by_street", None) or {}
+            min_wait_pot = wait_pots.get(current_state.value)
+            if min_wait_pot is not None and float(pot) > float(min_wait_pot) + 1e-6:
+                p_closed = float(min_wait_pot)
+                baseline_source = "same_street_waiting"
+
+        if p_closed is None or float(pot) < p_closed - 1e-6:
+            return None
+
+        n_opp = max(1, int(self.num_opponents or 1))
+        pot_f = float(pot)
+        if baseline_source == "previous_street":
+            p_elig_min = min(pot_f, p_closed + hero_contrib + hero_cap)
+            p_elig_max = min(pot_f, p_closed + hero_contrib + n_opp * hero_cap)
+        else:
+            p_elig_min = min(pot_f, max(p_closed, hero_contrib + hero_cap))
+            p_elig_max = min(pot_f, p_closed + n_opp * hero_cap)
+
+        p_elig_max = max(p_elig_min, p_elig_max)
+        uncalled_excess = max(0.0, pot_f - p_elig_min)
+
+        return {
+            "eff_call": eff_call,
+            "hero_cap": hero_cap,
+            "hero_contrib": hero_contrib,
+            "p_closed": p_closed,
+            "baseline_source": baseline_source,
+            "p_elig_min": p_elig_min,
+            "p_elig_max": p_elig_max,
+            "uncalled_excess": uncalled_excess,
+            "observed_pot": pot_f,
+        }
+
     @timed("financial_validation")
     def _financial_context_error(self, pot, call, context) -> Optional[str]:
         """Não estima fichas nem converte aposta nominal em call all-in."""
-        if context and context.get("action_type") == "ALL-IN":
+        if (
+            context
+            and context.get("action_type") == "ALL-IN"
+            and context.get("all_in_amount_semantics") != "TRACKED_EFFECTIVE_CALL"
+        ):
             displayed = context.get("all_in_displayed_amount")
             amount_text = f"{displayed:g}" if _valid_chip_amount(displayed) else "ilegível"
             return (f"ALL-IN reconhecido (valor exibido: {amount_text}). Cenário financeiro não suportado: "
@@ -650,6 +767,20 @@ class PokerAnalyticsApp:
         current_state = self.state_machine.current_state
         current_board = self.state_machine.board
 
+        resolved_all_in = (
+            self._resolve_tracked_all_in(pot_size, current_state, current_board, has_valid_hero, context)
+            if board_is_valid else None
+        )
+        if resolved_all_in is not None and context is not None:
+            bet_to_call = resolved_all_in["eff_call"]
+            context["bet_to_call"] = bet_to_call
+            context["all_in_nature"] = "CALL"
+            context["all_in_amount_semantics"] = "TRACKED_EFFECTIVE_CALL"
+            context["observed_raw_pot"] = resolved_all_in["observed_pot"]
+            context["eligible_pot_min"] = resolved_all_in["p_elig_min"]
+            context["eligible_pot_max"] = resolved_all_in["p_elig_max"]
+            context["uncalled_excess"] = resolved_all_in["uncalled_excess"]
+
         financial_error = self._financial_context_error(pot_size, bet_to_call, context) if board_is_valid else None
         if not board_is_valid or financial_error:
             # Não contamina o cache válido nem atualiza ranges com uma captura rejeitada.
@@ -703,7 +834,10 @@ class PokerAnalyticsApp:
             return analysis
 
         # 2. Otimização de Performance: Verifica se houve alteração na mesa
-        last_pot = self.last_analysis.get("pot_size") if self.last_analysis else None
+        last_pot = (
+            self.last_analysis.get("observed_pot_size", self.last_analysis.get("pot_size"))
+            if self.last_analysis else None
+        )
         last_bet = self.last_analysis.get("bet_to_call") if self.last_analysis else None
         last_hero = self.last_analysis.get("hero_cards") if self.last_analysis else None
         last_pos = self.last_analysis.get("hero_position") if self.last_analysis else None
@@ -836,33 +970,103 @@ class PokerAnalyticsApp:
 
             outs, draw_name = detect_draws(self.hero_cards, current_board)
 
-            # Motor de Risco e Tomada de Decisão
-            note(strategy_engine="blueprint" if current_state == HandState.PRE_FLOP else "cfr")
-            decision = timed_call("strategy", make_decision,
-                loose_mode=("--loose" in sys.argv),
-                p_win=p_win,
-                p_lose=p_lose,
-                p_tie=p_tie,
-                equity=equity,
-                num_opponents=self.num_opponents,
-                pot_size=pot_size,
-                bet_to_call=bet_to_call,
-                hero_stack=self.hero_stack,
-                state=current_state.value,
-                hero_cards=self.hero_cards,
-                board_cards=current_board,
-                outs=outs,
-                draw_name=draw_name,
-                hero_position=self.hero_position
-            )
+            if resolved_all_in is not None:
+                note(strategy_engine="tracked_all_in")
+                p_elig_min = resolved_all_in["p_elig_min"]
+                p_elig_max = resolved_all_in["p_elig_max"]
+                uncalled_excess = resolved_all_in["uncalled_excess"]
+                ev_min = calculate_ev(pot_size=p_elig_min, bet_to_call=bet_to_call, equity=equity)
+                ev_max = calculate_ev(pot_size=p_elig_max, bet_to_call=bet_to_call, equity=equity)
+                pot_odds_max = calculate_pot_odds(bet_to_call, p_elig_min)
+                pot_odds_min = calculate_pot_odds(bet_to_call, p_elig_max)
 
+                if ev_max < 0:
+                    all_in_action = "FOLD"
+                    all_in_amount = 0.0
+                    side_pot_ambiguous = False
+                    odds_txt = (
+                        f"{pot_odds_max:.2f}%"
+                        if math.isclose(pot_odds_min, pot_odds_max, abs_tol=1e-2)
+                        else f"{pot_odds_min:.2f}%–{pot_odds_max:.2f}%"
+                    )
+                    all_in_reason = (
+                        f"ALL-IN adversário coberto (excesso descontado: {uncalled_excess:g} fichas; "
+                        f"pote disputável: {p_elig_min:g}). Equity ({equity:.2f}%) abaixo das Pot Odds "
+                        f"exigidas ({odds_txt}) -> FOLD garantido."
+                    )
+                elif ev_min >= 0:
+                    all_in_action = "CALL"
+                    all_in_amount = bet_to_call
+                    side_pot_ambiguous = False
+                    all_in_reason = (
+                        f"ALL-IN adversário coberto (excesso descontado: {uncalled_excess:g} fichas; "
+                        f"pote disputável: {p_elig_min:g}). Equity ({equity:.2f}%) supera Pot Odds "
+                        f"exigidas ({pot_odds_max:.2f}%), EV {ev_min:+.1f} -> CALL ALL-IN lucrativo."
+                    )
+                else:
+                    all_in_action = "FOLD"
+                    all_in_amount = 0.0
+                    side_pot_ambiguous = True
+                    all_in_reason = (
+                        f"ALL-IN multiway: Equity ({equity:.2f}%) está entre o mínimo multiway "
+                        f"({pot_odds_min:.2f}%) e o 1x1 conservador ({pot_odds_max:.2f}%). "
+                        f"FOLD conservador (side pot exato não observado)."
+                    )
+
+                decision = {
+                    "action": all_in_action,
+                    "recommended_amount": all_in_amount,
+                    "pot_odds": pot_odds_max,
+                    "equity": equity,
+                    "ev": ev_min,
+                    "reason": all_in_reason,
+                }
+                if side_pot_ambiguous:
+                    decision["action_details"] = {
+                        "supported": False,
+                        "validation_reason": all_in_reason,
+                    }
+            else:
+                # Motor de Risco e Tomada de Decisão
+                note(strategy_engine="blueprint" if current_state == HandState.PRE_FLOP else "cfr")
+                decision = timed_call("strategy", make_decision,
+                    loose_mode=("--loose" in sys.argv),
+                    p_win=p_win,
+                    p_lose=p_lose,
+                    p_tie=p_tie,
+                    equity=equity,
+                    num_opponents=self.num_opponents,
+                    pot_size=pot_size,
+                    bet_to_call=bet_to_call,
+                    hero_stack=self.hero_stack,
+                    state=current_state.value,
+                    hero_cards=self.hero_cards,
+                    board_cards=current_board,
+                    outs=outs,
+                    draw_name=draw_name,
+                    hero_position=self.hero_position
+                )
+                if bet_to_call is not None and _valid_chip_amount(pot_size) and _valid_chip_amount(self.hero_stack):
+                    self._last_confirmed_pot = float(pot_size)
+                    self._last_confirmed_stack = float(self.hero_stack)
+                    self._last_confirmed_state = current_state
+                    wait_pots = getattr(self, "_min_waiting_pot_by_street", None)
+                    if wait_pots is None:
+                        wait_pots = {}
+                        self._min_waiting_pot_by_street = wait_pots
+                    prev_min = wait_pots.get(current_state.value)
+                    if prev_min is None or float(pot_size) < prev_min:
+                        wait_pots[current_state.value] = float(pot_size)
+
+            effective_pot_display = resolved_all_in["p_elig_min"] if resolved_all_in is not None else pot_size
             analysis = {
                 "state": current_state.value,
                 "board": current_board,
                 "hero_cards": self.hero_cards,
                 "hero_position": self.hero_position,
                 "hero_hand": hero_hand_desc,
-                "pot_size": pot_size,
+                "pot_size": effective_pot_display,
+                "observed_pot_size": pot_size,
                 "bet_to_call": bet_to_call,
                 "hero_stack": self.hero_stack,
                 "num_opponents": self.num_opponents,
@@ -884,6 +1088,11 @@ class PokerAnalyticsApp:
                 "sim_time": elapsed,
                 "recalculated": True,
             }
+            if resolved_all_in is not None:
+                analysis["uncalled_excess"] = resolved_all_in["uncalled_excess"]
+                analysis["eligible_pot_min"] = resolved_all_in["p_elig_min"]
+                analysis["eligible_pot_max"] = resolved_all_in["p_elig_max"]
+                analysis["tracked_all_in"] = True
             analysis.update({key: decision[key] for key in
                              ("action_details", "selected_action", "selected_action_probability", "cfr_strategy")
                              if key in decision})
@@ -930,6 +1139,78 @@ class PokerAnalyticsApp:
             self.render_dashboard(analysis, cached=False)
 
         return analysis
+
+    @staticmethod
+    def _build_site_shortcut_guide(a: Dict[str, Any]) -> List[str]:
+        """
+        Traduz a ação e o tamanho numérico do modelo para os atalhos diretos da
+        interface do Replay Poker ([ 1/2 POTE ], [ POTE ], [ MÁXIMO ], etc.),
+        evitando confusão entre valor incremental, raise-to e tamanho do pote.
+        """
+        act = a.get("action", "")
+        amt = float(a.get("recommended_amount") or 0.0)
+        pot = float(a.get("pot_size") or 0.0)
+        call_amt = float(a.get("bet_to_call") or 0.0)
+        stack = float(a.get("hero_stack") or 0.0)
+        code = a.get("selected_action") or ""
+
+        if act == "FOLD":
+            return ["COMO JOGAR NO SITE: Clicar em [ FOLD / DESISTIR ] (0 fichas)"]
+        if act == "CHECK":
+            return ["COMO JOGAR NO SITE: Clicar em [ CHECK / PASSAR ] (grátis)"]
+        if act == "CALL":
+            if a.get("call_is_all_in"):
+                return [f"COMO JOGAR NO SITE: Clicar em [ ALL-IN {amt:g} ] (Pagar All-In com seu stack)"]
+            return [f"COMO JOGAR NO SITE: Clicar em [ CALL / PAGAR {amt:g} ]"]
+        if act == "ALL-IN":
+            return [f"COMO JOGAR NO SITE: Atalho [ MÁXIMO ] ➜ clicar em [ ALL-IN ] ({amt:g} fichas)"]
+
+        if act == "BET":
+            ratio = (amt / pot) if pot > 0 else 0.5
+            if (stack > 0 and amt >= 0.88 * stack) or code == "ALL_IN":
+                return [
+                    "COMO JOGAR NO SITE: Atalho [ MÁXIMO ] ➜ clicar em [ APOSTAR / BET ]",
+                    f"Resumo em fichas: Colocar tudo (~{amt:g} fichas)",
+                ]
+            if code == "BET_100" or ratio >= 0.75:
+                return [
+                    "COMO JOGAR NO SITE: Atalho [ POTE ] ➜ clicar em [ APOSTAR / BET ]",
+                    f"Resumo em fichas: Apostar o pote (~{max(1.0, pot):.0f} fichas; cálculo: {amt:g})",
+                ]
+            if code == "BET_50" or ratio >= 0.36:
+                return [
+                    "COMO JOGAR NO SITE: Atalho [ 1/2 POTE ] ➜ clicar em [ APOSTAR / BET ]",
+                    f"Resumo em fichas: Apostar meio pote (~{max(1.0, 0.5 * pot):.0f} fichas; cálculo: {amt:g})",
+                ]
+            return [
+                "COMO JOGAR NO SITE: Atalho [ 1/2 POTE ] (ou aposta mínima) ➜ clicar em [ APOSTAR / BET ]",
+                f"Resumo em fichas: Aposta baixa (~{amt:g} fichas) ou usar [ 1/2 POTE ] (~{max(1.0, 0.5 * pot):.0f} fichas)",
+            ]
+
+        if act == "RAISE":
+            inc = max(0.0, amt - call_amt)
+            ratio = (inc / pot) if pot > 0 else 0.5
+            if (stack > 0 and amt >= 0.88 * stack) or code == "ALL_IN":
+                return [
+                    "COMO JOGAR NO SITE: Atalho [ MÁXIMO ] ➜ clicar em [ AUMENTAR / ALL-IN ]",
+                    f"Resumo em fichas: Colocar tudo (~{amt:g} fichas nesta jogada)",
+                ]
+            if code == "BET_100" or ratio >= 0.75:
+                return [
+                    "COMO JOGAR NO SITE: Atalho [ POTE ] ➜ clicar em [ AUMENTAR / RAISE ]",
+                    f"Resumo em fichas: Paga {call_amt:g} + sobe +{inc:g} = ~{amt:g} fichas colocadas agora",
+                ]
+            if code == "BET_50" or ratio >= 0.36:
+                return [
+                    "COMO JOGAR NO SITE: Atalho [ 1/2 POTE ] ➜ clicar em [ AUMENTAR / RAISE ]",
+                    f"Resumo em fichas: Paga {call_amt:g} + sobe +{inc:g} = ~{amt:g} fichas colocadas agora",
+                ]
+            return [
+                "COMO JOGAR NO SITE: Atalho [ 1/2 POTE ] (ou Raise Mínimo) ➜ clicar em [ AUMENTAR / RAISE ]",
+                f"Resumo em fichas: Paga {call_amt:g} + sobe +{inc:g} = ~{amt:g} fichas (ou clique direto em [ 1/2 POTE ])",
+            ]
+
+        return []
 
     def render_dashboard(self, a: Dict[str, Any], cached: bool = False):
         """Renderiza o painel visual formatado no terminal com cores ANSI."""
@@ -996,14 +1277,21 @@ class PokerAnalyticsApp:
         print(f"╠{sep_double}╣")
         print(f"║ {C_BOLD}DADOS DA RODADA:{C_RESET}")
         call_display = f"{a['bet_to_call']:8.1f}" if a["bet_to_call"] is not None else "Desconhecido"
+        pot_label = "Pote Disputável:" if a.get("uncalled_excess", 0) > 0 else "Pote Atual:     "
         print(
-            f"║   • Pote Atual:        {a['pot_size']:8.1f} fichas   │ "
+            f"║   • {pot_label}   {a['pot_size']:8.1f} fichas   │ "
             f"• Aposta a Pagar (Call): {call_display} fichas"
         )
         print(
             f"║   • Stack do Hero:     {a['hero_stack']:8.1f} fichas   │ "
             f"• Pot Odds Exigidas:     {a['pot_odds']:8.2f}%"
         )
+        if a.get("uncalled_excess", 0) > 0:
+            raw_pot = a.get("observed_pot_size", a["pot_size"] + a["uncalled_excess"])
+            print(
+                f"║   • {C_YELLOW}Nota All-In: Pote bruto na tela {raw_pot:.1f} -> descontadas "
+                f"{a['uncalled_excess']:.1f} fichas excedentes do vilão.{C_RESET}"
+            )
         print(f"╠{sep_double}╣")
         range_val = a.get('opp_range_percent', 1.0)
         range_str = range_val if isinstance(range_val, str) else ("100% Aleatório" if range_val == 1.0 else f"Top {int(range_val*100)}% Range")
@@ -1030,6 +1318,10 @@ class PokerAnalyticsApp:
         available = a.get("action_available", False)
         label = "RECOMENDAÇÃO PARA A CAPTURA" if available else "ANÁLISE INFORMATIVA - AÇÃO DO MODELO"
         print(f"║   >>> {label}: {action_color}[ {a['action']} ]{C_RESET} ")
+        for idx, guide_line in enumerate(self._build_site_shortcut_guide(a)):
+            prefix = "➜" if idx == 0 else " "
+            color = f"{C_BOLD}{C_YELLOW}" if idx == 0 else C_WHITE
+            print(f"║   {prefix} {color}{guide_line}{C_RESET}")
         print(f"║   • Contexto: {a.get('action_status', 'Turno e ações não verificados.')}")
         context = a.get("action_context") or {}
         observed = ", ".join(context.get("available_actions", [])) or "Não confirmadas"

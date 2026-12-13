@@ -180,20 +180,73 @@ def _select_postflop_cfr_action(
     cfr_strategy: Dict[str, float],
     equity: float,
     outs: int = 0,
+    *,
+    bet_to_call: float = 0.0,
+    pot_size: float = 0.0,
+    hero_stack: float = 0.0,
+    pot_odds: float = 0.0,
+    num_opponents: Optional[int] = None,
+    state: str = "FLOP",
+    hand_category: int = 0,
+    texture: Optional[Dict[str, bool]] = None,
 ) -> str:
     """
-    Seleciona a ação pós-flop do equilíbrio DCFR corrigindo o viés de fatiamento de tamanhos
-    (1 ramo CHECK/CALL vs até 4 ramos BET_25/BET_50/BET_100/ALL_IN).
-    Para mãos de valor ou semi-blefes fortes (equity >= 42% ou outs >= 8), agrega a massa
-    da família agressiva antes de escolher o melhor tamanho dentro dela.
+    Seleciona a ação pós-flop do equilíbrio DCFR corrigindo:
+    1. Viés de fatiamento de tamanhos (1 ramo CHECK/CALL vs até 4 ramos BET_25/BET_50/BET_100/ALL_IN)
+       para mãos de valor ou semi-blefes fortes (equity >= 42% ou outs >= 8).
+    2. Micro-blefes residuais em potes multiway com "ar morto" (equity < 8% e 0 outs).
+    3. Controle de pote no Turn/River com mãos de no máximo 1 par (overpair/top pair) quando
+       enfrentam aposta/raise em boards muito perigosos (3 cartas do mesmo naipe ou conectados).
+    4. Defesa de probe-bets pequenas no Flop multiway (<= 35% do pote e <= 8% do stack) com
+       par feito ou draw forte (8+ outs) quando o CALL tem EV positivo claro, corrigindo o
+       pessimismo de colusão da árvore zero-sum de 2 jogadores em 3 streets.
     """
+    n_opp = max(1, int(num_opponents)) if (num_opponents is not None and not isinstance(num_opponents, bool)) else 1
+    wet_board = bool(texture and (texture.get("monotone") or texture.get("connected")))
+
+    # 1. Supressão de blefe sem outs ("ar morto") contra múltiplos oponentes
+    if bet_to_call == 0 and n_opp >= 2 and equity < 8.0 and outs == 0:
+        if "CALL" in cfr_strategy and cfr_strategy.get("CALL", 0.0) > 0.0:
+            return "CALL"
+
     best_action = max(cfr_strategy.items(), key=lambda x: x[1])[0]
+
+    # 2. Controle de pote com <= 1 Par diante de aposta/raise no Turn/River em board molhado
+    if (
+        bet_to_call > 0
+        and state in ("TURN", "RIVER")
+        and hand_category <= 1
+        and wet_board
+        and equity < 78.0
+        and best_action not in ("FOLD", "CALL")
+        and "CALL" in cfr_strategy
+    ):
+        return "CALL" if equity >= pot_odds else "FOLD"
+
+    # 3. Defesa de probe-bet barata no Flop multiway com par feito ou draw forte e EV+ claro
+    if (
+        best_action == "FOLD"
+        and state == "FLOP"
+        and n_opp >= 2
+        and pot_size > 0
+        and 0 < bet_to_call <= 0.35 * pot_size
+        and (hero_stack <= 0 or bet_to_call <= 0.08 * hero_stack)
+        and (hand_category >= 1 or outs >= 8)
+        and equity >= pot_odds + 2.5
+        and "CALL" in cfr_strategy
+    ):
+        return "CALL"
+
     if best_action not in ("FOLD", "CALL"):
         return best_action
 
     p_passive_best = max(cfr_strategy.get("FOLD", 0.0), cfr_strategy.get("CALL", 0.0))
     aggr_items = [(a, p) for a, p in cfr_strategy.items() if a not in ("FOLD", "CALL")]
     if not aggr_items:
+        return best_action
+
+    # Não agrega raises agressivos se estivermos em modo controle de pote com <= 1 par em board molhado
+    if bet_to_call > 0 and state in ("TURN", "RIVER") and hand_category <= 1 and wet_board and equity < 78.0:
         return best_action
 
     p_aggr = math.fsum(p for _, p in aggr_items)
@@ -243,9 +296,11 @@ def make_decision(
     texture = analyze_board_texture(board_cards) if board_cards else {"paired": False, "monotone": False, "connected": False, "dry": True}
     
     has_pair_or_better = False
+    hand_category = 0
     if hero_cards and board_cards:
         score_cards = evaluate_7_cards(hero_cards + board_cards)
-        if score_cards[0] >= 1: # Pelo menos um par
+        hand_category = score_cards[0]
+        if hand_category >= 1: # Pelo menos um par
             has_pair_or_better = True
             
     # Camada 1 (Pré-Flop): OpenSpiel GTO 169-Hand 6-Max Blueprint Strategy
@@ -378,8 +433,20 @@ def make_decision(
                 )
                 
                 if cfr_strategy:
-                    # Seleciona a ação corrigindo viés de divisão de tamanhos (família vs sizing)
-                    chosen_action = _select_postflop_cfr_action(cfr_strategy, equity=equity, outs=outs)
+                    # Seleciona a ação corrigindo viés de divisão de tamanhos, blefes mortos e pot control
+                    chosen_action = _select_postflop_cfr_action(
+                        cfr_strategy,
+                        equity=equity,
+                        outs=outs,
+                        bet_to_call=eff_call_for_profile,
+                        pot_size=eff_pot_for_profile,
+                        hero_stack=hero_stack,
+                        pot_odds=pot_odds,
+                        num_opponents=num_opponents,
+                        state=state,
+                        hand_category=hand_category,
+                        texture=texture,
+                    )
                     
                     if any(a not in root_node.children for a in cfr_strategy):
                         raise ValueError("Solver retornou ação sem ramo financeiro avaliado.")

@@ -154,7 +154,14 @@ class SubgameRangeProfile:
                     polarized.append(base_w * max(0.15, 0.65 - 0.25 * bet_pressure))
                 else:
                     polarized.append(base_w * (1.15 + 0.75 * bet_pressure * (q ** 2)))
-            raw_v = polarized
+            # Interpolação contínua por pressão relativa da aposta: evita salto
+            # descontínuo em probe/block bets pequenas (<= 25%-35% do pote),
+            # atingindo polarização plena a partir de ~65% do pote.
+            pol_strength = min(1.0, bet_pressure / 0.65)
+            raw_v = [
+                (1.0 - pol_strength) * bw + pol_strength * pw
+                for bw, pw in zip(raw_v, polarized)
+            ]
 
         v_sum = math.fsum(raw_v)
         villain_priors = tuple(w / v_sum for w in raw_v)
@@ -180,20 +187,27 @@ class SubgameRangeProfile:
             target_equities[i] = min(1.0 - 0.005 * (k - i), max(target_equities[i], target_equities[i - 1] + eps))
 
         # 4. Temperatura de realização de equity por street e draws (outs / textura)
+        # Diante de aposta/raise no Turn/River em board molhado (3-flush / conectado),
+        # a seleção adversa contra o topo do range do vilão é mais íngreme (menor tau).
         street_upper = (street or "FLOP").upper()
-        wet_bonus = 0.025 if (texture and not texture.get("dry", True)) else 0.0
+        is_wet = bool(texture and (texture.get("monotone") or texture.get("connected")))
         if street_upper == "RIVER":
-            base_tau = 0.085
+            base_tau = 0.070 if (is_wet and bet_to_call > 0) else 0.085
         elif street_upper == "TURN":
-            base_tau = 0.14 + 0.008 * max(0, int(outs)) + wet_bonus
+            wet_adj = -0.025 if (is_wet and bet_to_call > 0) else (0.020 if is_wet else 0.0)
+            draw_adj = 0.008 * max(0, int(outs)) if bet_to_call == 0 else 0.003 * max(0, int(outs))
+            base_tau = max(0.075, 0.14 + draw_adj + wet_adj)
         else:  # FLOP
+            wet_bonus = 0.025 if (texture and not texture.get("dry", True)) else 0.0
             base_tau = 0.18 + 0.010 * max(0, int(outs)) + wet_bonus
 
         rows: List[Tuple[float, ...]] = []
         for b0 in range(k):
             bucket_tau = base_tau
-            if b0 == hero_bucket and outs >= 8 and street_upper in ("FLOP", "TURN"):
+            if b0 == hero_bucket and outs >= 8 and street_upper == "FLOP":
                 bucket_tau += 0.05
+            elif b0 == hero_bucket and outs >= 8 and street_upper == "TURN" and bet_to_call == 0:
+                bucket_tau += 0.04
             row = _calibrate_bucket_row(target_equities[b0], quantiles, villain_priors, bucket_tau)
             rows.append(tuple(row))
 
