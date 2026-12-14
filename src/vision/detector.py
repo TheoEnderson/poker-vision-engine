@@ -641,6 +641,7 @@ def find_and_detect_hero_cards(
             candidate_boxes = close_boxes[:1]
         else:
             diagnostics["rejection"] = "NO_CANDIDATE_AT_KNOWN_SEAT"
+            diagnostics["unmatched_open_candidates"] = len(candidate_boxes)
             if verbose:
                 print("[INFO] Nenhuma carta aberta detectada no assento conhecido do Hero.")
             return ([], None) if return_coords else []

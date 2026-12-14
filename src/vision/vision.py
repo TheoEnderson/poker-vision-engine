@@ -5,6 +5,7 @@ Módulo de captura de tela de alta performance para Linux (Wayland e X11) e Wind
 
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional, Union
 import cv2
@@ -19,50 +20,69 @@ import websocket
 import json
 import base64
 
+_cdp_unavailable_until: float = 0.0
+
+
 def grab_screen_cdp() -> Optional[np.ndarray]:
     """
     Captura a aba do ReplayPoker diretamente do motor do Chrome via DevTools Protocol (CDP).
     Fura completamente bloqueios do Wayland e ignora janelas sobrepostas.
     """
+    global _cdp_unavailable_until
+    now = time.monotonic()
+    if now < _cdp_unavailable_until:
+        return None
+
+    ws = None
     try:
-        res = requests.get('http://localhost:9222/json', timeout=1.0)
+        res = requests.get('http://localhost:9222/json', timeout=0.5)
         tabs = res.json()
-        
+
         # Procura a aba do ReplayPoker ou a primeira aba válida do tipo 'page'
         tab = next((t for t in tabs if t['type'] == 'page' and 'replaypoker' in t.get('url', '').lower()), None)
         if not tab:
             tab = next((t for t in tabs if t['type'] == 'page' and not t['url'].startswith('chrome-extension')), None)
-            
+
         if not tab:
             return None
-            
+
         ws_url = tab['webSocketDebuggerUrl']
-        ws = websocket.create_connection(ws_url, timeout=2.0)
-        
+        ws = websocket.create_connection(ws_url, timeout=1.5)
+        ws.settimeout(1.5)
+
         ws.send(json.dumps({"id": 1, "method": "Page.captureScreenshot", "params": {"format": "png"}}))
-        
         result = json.loads(ws.recv())
-        ws.close()
-        
+
         if 'result' in result and 'data' in result['result']:
             img_data = base64.b64decode(result['result']['data'])
             nparr = np.frombuffer(img_data, np.uint8)
             frame = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            
+            if frame is None:
+                return None
+
             # Ajuste de alinhamento: o CDP captura apenas o viewport (ex: 1920x989).
-            # Como as ROIs do bot foram calibradas para tela cheia (1920x1080), 
+            # Como as ROIs do bot foram calibradas para tela cheia (1920x1080),
             # adicionamos uma faixa preta no topo equivalente ao tamanho da barra do Ubuntu + abas do Chrome
             h, w = frame.shape[:2]
             if h < 1080 and w == 1920:
                 pad_h = 1080 - h
                 padding = np.zeros((pad_h, w, 3), dtype=np.uint8)
                 frame = np.vstack((padding, frame))
-                
+
             return frame
-            
+
+    except requests.exceptions.ConnectionError:
+        _cdp_unavailable_until = time.monotonic() + 10.0
+        return None
     except Exception:
         return None
-    
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
     return None
 
 def grab_screen() -> np.ndarray:

@@ -142,6 +142,13 @@ class SubgameRangeProfile:
             for i in range(k)
         ]
 
+        street_upper = (street or "FLOP").upper()
+        is_heads_up_early = (
+            num_opponents == 1
+            and not isinstance(num_opponents, bool)
+            and street_upper in ("FLOP", "TURN")
+        )
+
         if bet_to_call > 0 and pot_size > 0:
             pot_odds_frac = bet_to_call / (pot_size + bet_to_call)
             bet_pressure = min(2.0, bet_to_call / max(1.0, pot_size))
@@ -149,15 +156,22 @@ class SubgameRangeProfile:
             for idx, (q, base_w) in enumerate(zip(quantiles, raw_v)):
                 if idx == 0:
                     bluff_factor = pot_odds_frac / (1.0 + 0.75 * (n_opp - 1))
-                    polarized.append(base_w * (0.25 + 0.90 * bluff_factor))
+                    if is_heads_up_early:
+                        air_base = 0.58 if street_upper == "FLOP" else 0.40
+                        polarized.append(base_w * (air_base + 0.85 * bluff_factor))
+                    else:
+                        polarized.append(base_w * (0.25 + 0.90 * bluff_factor))
                 elif idx in (1, 2):
-                    polarized.append(base_w * max(0.15, 0.65 - 0.25 * bet_pressure))
+                    if is_heads_up_early:
+                        mid_base = 0.85 if street_upper == "FLOP" else 0.74
+                        polarized.append(base_w * max(0.30, mid_base - 0.20 * bet_pressure))
+                    else:
+                        polarized.append(base_w * max(0.15, 0.65 - 0.25 * bet_pressure))
                 else:
                     polarized.append(base_w * (1.15 + 0.75 * bet_pressure * (q ** 2)))
-            # Interpolação contínua por pressão relativa da aposta: evita salto
-            # descontínuo em probe/block bets pequenas (<= 25%-35% do pote),
-            # atingindo polarização plena a partir de ~65% do pote.
-            pol_strength = min(1.0, bet_pressure / 0.65)
+            # No Heads-Up Flop/Turn, c-bets padrão (<= 60% pote) vêm de ranges merged muito mais largos
+            pol_scale = (1.05 if street_upper == "FLOP" else 0.82) if is_heads_up_early else 0.65
+            pol_strength = min(1.0, bet_pressure / pol_scale)
             raw_v = [
                 (1.0 - pol_strength) * bw + pol_strength * pw
                 for bw, pw in zip(raw_v, polarized)
@@ -189,7 +203,6 @@ class SubgameRangeProfile:
         # 4. Temperatura de realização de equity por street e draws (outs / textura)
         # Diante de aposta/raise no Turn/River em board molhado (3-flush / conectado),
         # a seleção adversa contra o topo do range do vilão é mais íngreme (menor tau).
-        street_upper = (street or "FLOP").upper()
         is_wet = bool(texture and (texture.get("monotone") or texture.get("connected")))
         if street_upper == "RIVER":
             base_tau = 0.070 if (is_wet and bet_to_call > 0) else 0.085

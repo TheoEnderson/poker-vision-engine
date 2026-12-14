@@ -41,6 +41,78 @@ POSITION_PLAYABILITY_SHIFT: Dict[str, float] = {
     "BB":  +0.020,
 }
 
+_RANK_VAL_LOOKUP: Dict[str, int] = {
+    "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7,
+    "8": 8, "9": 9, "T": 10, "J": 11, "Q": 12, "K": 13, "A": 14,
+}
+
+
+def normalize_heads_up_position(
+    position: Optional[str],
+    bet_to_call: float = 0.0,
+    pot_size: Optional[float] = None,
+    hero_stack: Optional[float] = None,
+) -> str:
+    """
+    Normaliza a posição efetiva quando há exatamente 1 oponente ativo (`num_opponents == 1`).
+    Numa mesa 6-max com 4 assentos vazios, a geometria fixa de ângulos rotula o oponente
+    sentado do outro lado com o botão D como se o Hero fosse 'UTG'/'MP'/'CO'. Porém, com
+    apenas 1 adversário segurando cartas, se o Hero não é o BTN, o Hero é necessariamente
+    o Big Blind (BB) fechando a ação pré-flop.
+    """
+    pos_key = (position or "").strip().upper()
+    if pos_key == "BTN":
+        return "BTN"
+    if pos_key in ("BB", "SB", "UTG", "MP", "CO"):
+        return "BB"
+    if bet_to_call > 0 and pot_size is not None and pot_size > 0:
+        pot_odds_frac = bet_to_call / (pot_size + bet_to_call)
+        stack = float(hero_stack) if (hero_stack is not None and hero_stack > 0) else pot_size * 20.0
+        bet_stack_ratio = bet_to_call / stack
+        # No 1v1 Heads-Up, completar 0.5 BB num pote de 1.5 BB (pot odds = 25.0%) é exclusivo do BTN/SB
+        if 0.21 <= pot_odds_frac <= 0.265 and bet_stack_ratio <= 0.06:
+            return "BTN"
+    return ""
+
+
+def _compute_heads_up_playability(
+    hand_code: str,
+    base_score: float,
+    hu_pos: str,
+    loose_mode: bool,
+    bet_stack_ratio: float,
+) -> float:
+    """
+    Ajusta o quantil 6-max para a física real de Heads-Up (1v1):
+    Contra um único range aleatório/amplo, Ases e Reis offsuit não sofrem a severa
+    dominação multiway de 5 oponentes, e conectores baixos ganham realização direta.
+    """
+    bonus = 0.0
+    if len(hand_code) == 3 and hand_code[2] == "o":
+        v1 = _RANK_VAL_LOOKUP.get(hand_code[0], 0)
+        v2 = _RANK_VAL_LOOKUP.get(hand_code[1], 0)
+        gap = v1 - v2 - 1
+        if v1 == 14 and v2 <= 9:
+            bonus += 0.14  # A2o-A9o: ~53%-61% de equidade bruta no 1v1
+        elif v1 == 13 and v2 <= 9:
+            bonus += 0.07  # K2o-K9o
+        elif v1 == 12 and v2 <= 9:
+            bonus += 0.03  # Q2o-Q9o
+        if gap == 0 and 5 <= v1 <= 9:
+            bonus += 0.08  # Conectores diretos 54o-98o
+        elif gap == 1 and 6 <= v1 <= 9:
+            bonus += 0.03
+
+    if hu_pos == "BTN":
+        bonus += 0.035
+    elif hu_pos == "BB":
+        bonus += 0.015
+
+    if loose_mode and bet_stack_ratio < 0.25:
+        bonus += 0.025
+
+    return max(0.0, min(0.999, base_score + bonus))
+
 
 def _score_to_continuous_bucket(score: float, quantiles: List[float]) -> float:
     """Mapeia um quantil [0, 1] para coordenada contínua em [0, K-1] para interpolação suave."""
@@ -180,10 +252,73 @@ class PreflopBlueprint:
         stack = float(hero_stack) if (hero_stack is not None and hero_stack > 0) else max(bet_to_call, pot * max(0.1, spr))
         pot_odds_frac = bet_to_call / (pot + bet_to_call) if (pot + bet_to_call) > 0 else 0.0
         bet_stack_ratio = bet_to_call / stack if stack > 0 else 1.0
+        is_heads_up = (num_opponents == 1 and not isinstance(num_opponents, bool))
         n_opp = max(1, int(num_opponents)) if (num_opponents is not None and not isinstance(num_opponents, bool)) else 1
 
-        # Proteção estrita de sobrevivência de stack contra apostas pesadas / all-in com mãos fracas
         base_score = get_hand_playability_score(hand_code)
+
+        # Modo Heads-Up (1v1 explícito): ranges amplos, agressivos e balanceados com traps/3-bets
+        if is_heads_up:
+            hu_pos = normalize_heads_up_position(position, bet_to_call, pot, stack)
+            hu_score = _compute_heads_up_playability(hand_code, base_score, hu_pos, loose_mode, bet_stack_ratio)
+            eq_frac = (float(equity) / 100.0) if equity is not None else hu_score * 0.65
+
+            # Sobrevivência contra shove / 4-bet gigante no 1v1
+            if bet_to_call > 0 and (bet_stack_ratio >= 0.38 or pot_odds_frac >= 0.45):
+                if hu_score < 0.48 or (hu_score < 0.86 and eq_frac < pot_odds_frac + 0.015):
+                    return {"FOLD": 1.0}
+                if hu_score >= 0.94:
+                    return {"ALL_IN": 0.65, "CALL": 0.35} if bet_stack_ratio < 0.85 else {"CALL": 1.0}
+                return {"CALL": 1.0}
+
+            # 1. Check grátis no BB (oponente apenas completou o SB)
+            if bet_to_call <= 0:
+                if hu_score >= 0.82:
+                    return {"BET_100": 0.80, "CALL": 0.20}
+                if hu_score >= 0.58:
+                    return {"BET_100": 0.56, "CALL": 0.44}
+                if hu_score >= 0.30:
+                    return {"CALL": 0.72, "BET_50": 0.28}
+                return {"CALL": 1.0}
+
+            # 2. BTN/SB First-In completando 0.5 BB num pote de 1.5 BB (pot odds <= 26.5%)
+            if pot_odds_frac <= 0.265 and bet_stack_ratio <= 0.06:
+                if hu_score < 0.21:
+                    return {"FOLD": 1.0}
+                if hu_score < 0.42:
+                    return {"CALL": 0.68, "BET_50": 0.32}
+                if hu_score < 0.68:
+                    return {"BET_50": 0.58, "CALL": 0.42}
+                if hu_score < 0.90:
+                    return {"BET_100": 0.62, "BET_50": 0.16, "CALL": 0.22}
+                return {"BET_100": 0.84, "CALL": 0.16}
+
+            # 3. BB fechando a ação contra min-raise / open padrão (26.5% < pot odds <= 35.5%)
+            if pot_odds_frac <= 0.355 and bet_stack_ratio <= 0.14:
+                min_defend = 0.34 + max(0.0, (pot_odds_frac - 0.29) * 1.8)
+                if hu_score < min_defend:
+                    if equity is not None and eq_frac >= pot_odds_frac + 0.085 and hu_score >= 0.28:
+                        return {"CALL": 0.85, "FOLD": 0.15}
+                    return {"FOLD": 1.0}
+                if hu_score < 0.64:
+                    return {"CALL": 0.80, "BET_100": 0.20}
+                if hu_score < 0.88:
+                    return {"CALL": 0.68, "BET_100": 0.32}
+                return {"BET_100": 0.78, "CALL": 0.22}
+
+            # 4. Enfrentando 3-bet ou raise pesado no 1v1 (pot odds > 35.5%, ex: Call 60 num pote de 100)
+            min_3bet_def = 0.56 + max(0.0, (pot_odds_frac - 0.36) * 1.5)
+            if hu_score < min_3bet_def:
+                return {"FOLD": 1.0}
+            if hu_score < 0.86:
+                return {"CALL": 0.78, "FOLD": 0.22}
+            if hu_score < 0.95:
+                return {"CALL": 0.62, "BET_100": 0.38}
+            if spr <= 6.0:
+                return {"BET_100": 0.60, "ALL_IN": 0.24, "CALL": 0.16}
+            return {"BET_100": 0.72, "CALL": 0.28}
+
+        # Proteção estrita de sobrevivência de stack contra apostas pesadas / all-in com mãos fracas (6-max / multiway)
         if bet_to_call > 0 and (bet_stack_ratio >= 0.38 or pot_odds_frac >= 0.45):
             eq_frac = (float(equity) / 100.0) if equity is not None else base_score * 0.5
             if tier >= 4 or (base_score < 0.85 and eq_frac < pot_odds_frac):
@@ -263,14 +398,38 @@ class PreflopBlueprint:
         return CFRSolver._normalize({a: max(0.0, p) for a, p in blended.items()})
 
     @classmethod
-    def sample_action(cls, strategy: Dict[str, float], deterministic: bool = True) -> str:
+    def sample_action(
+        cls,
+        strategy: Dict[str, float],
+        deterministic: bool = True,
+        mix_u: Optional[float] = None,
+    ) -> str:
         """
         Seleciona a ação recomendada a partir da distribuição de equilíbrio.
-        Por padrão (`deterministic=True`), seleciona a ação de maior suporte no equilíbrio
-        (evitando oscilação estocástica entre frames idênticos no modo `--live`).
+        - Se `mix_u` em [0, 1) for fornecido (derivado deterministicamente do naipe/contexto da mão),
+          executa a estratégia mista GTO real entre os ramos qualificados sem oscilar entre frames!
+        - Caso contrário (`deterministic=True`), seleciona a ação de maior suporte no equilíbrio.
         """
         if not strategy:
             return "FOLD"
+        if mix_u is not None and 0.0 <= mix_u < 1.0:
+            non_fold_mass = math.fsum(p for a, p in strategy.items() if a != "FOLD" and p > 0.0)
+            order = ("BET_100", "BET_50", "BET_25", "ALL_IN", "CALL", "FOLD")
+            qualified = []
+            for act in order:
+                prob = float(strategy.get(act, 0.0))
+                if prob < 0.14:
+                    continue
+                if act == "FOLD" and non_fold_mass >= 0.65:
+                    continue
+                qualified.append((act, prob))
+            if len(qualified) >= 2:
+                total = math.fsum(p for _, p in qualified)
+                acc = 0.0
+                for act, prob in qualified:
+                    acc += prob / total
+                    if mix_u <= acc or act == qualified[-1][0]:
+                        return act
         if deterministic:
             tie_break = {"CALL": 4, "BET_50": 3, "BET_100": 2, "BET_25": 1, "ALL_IN": 0, "FOLD": -1}
             return max(strategy.items(), key=lambda item: (round(item[1], 12), tie_break.get(item[0], 0)))[0]

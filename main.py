@@ -10,7 +10,7 @@ import json
 import sys
 import time
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -1267,9 +1267,13 @@ class PokerAnalyticsApp:
             f"{C_BOLD}JOGO ATUAL:{C_RESET}      {a['hero_hand']}"
         )
         pos_str = a.get("hero_position", getattr(self, "hero_position", "Desconhecida"))
-        if a.get("position_basis") and pos_str != "Desconhecida":
-            pos_str += " (estimativa 6-max)"
         num_opponents = a.get("num_opponents", self.num_opponents)
+        if num_opponents == 1 and pos_str in ("UTG", "MP", "CO", "SB", "BB"):
+            pos_str = "BB (1v1 Heads-Up)"
+        elif num_opponents == 1 and pos_str == "BTN":
+            pos_str = "BTN (1v1 Heads-Up)"
+        elif a.get("position_basis") and pos_str != "Desconhecida":
+            pos_str += " (estimativa 6-max)"
         print(
             f"║ {C_BOLD}POSIÇÃO HERO:{C_RESET}     {pos_str:<14s} ║ "
             f"{C_BOLD}OPONENTES:{C_RESET}       {num_opponents}"
@@ -1382,13 +1386,21 @@ def run_live(poll_interval: float = POLL_INTERVAL, debug_hands: bool = False):
 
     uncertain_key = None
     uncertain_count = 0
+    hero_hint_misses = 0
+    is_tty = bool(getattr(sys.stdout, "isatty", lambda: False)())
     # Todas as tarefas consomem a mesma captura imutável e são concluídas antes
     # de atualizar a FSM. Nenhum resultado óptico é reaproveitado entre frames.
     ocr_pool = ThreadPoolExecutor(max_workers=4)
 
+    def clear_status_line():
+        sys.stdout.write("\r" + " " * 100 + "\r")
+        sys.stdout.flush()
+
     def flush_uncertain():
         nonlocal uncertain_key, uncertain_count
         if uncertain_count > 1:
+            if is_tty:
+                clear_status_line()
             print(f"[CAPTURAS INCERTAS CONSOLIDADAS: {uncertain_count} com o mesmo motivo]")
         uncertain_key, uncertain_count = None, 0
 
@@ -1410,6 +1422,15 @@ def run_live(poll_interval: float = POLL_INTERVAL, debug_hands: bool = False):
             hero_detected, detected_box = hero_res
             if detected_box is not None:
                 app.hero_coords = detected_box
+                hero_hint_misses = 0
+            elif (
+                getattr(app, "hero_coords", None) is not None
+                and hero_diagnostics.get("rejection") == "NO_CANDIDATE_AT_KNOWN_SEAT"
+                and hero_diagnostics.get("unmatched_open_candidates", 0) >= 1
+            ):
+                hero_hint_misses += 1
+            else:
+                hero_hint_misses = 0
 
             has_valid_detected = (
                 isinstance(hero_detected, list)
@@ -1454,7 +1475,27 @@ def run_live(poll_interval: float = POLL_INTERVAL, debug_hands: bool = False):
             )
             futures = [ocr_pool.submit(copy_context().run, timed_call, stage, function, frame, **options)
                        for stage, function, options in requests]
-            observed_pot, observed_identity, turn_info, new_position = [future.result() for future in futures]
+            try:
+                observed_pot, observed_identity, turn_info, new_position = [
+                    future.result(timeout=3.5) for future in futures
+                ]
+            except (FuturesTimeoutError, TimeoutError):
+                ocr_pool.shutdown(wait=False, cancel_futures=True)
+                ocr_pool = ThreadPoolExecutor(max_workers=4)
+                if is_tty:
+                    sys.stdout.write(f"\r{C_YELLOW}[RECUPERANDO OCR LENTO - CICLO DESCARTADO COM SEGURANÇA]{C_RESET}   ")
+                    sys.stdout.flush()
+                finish_cycle("ocr_timeout")
+                time.sleep(poll_interval)
+                continue
+
+            # Autorrecuperação de hero_coords caso a janela/assento tenha se deslocado
+            if hero_hint_misses > 0 and (
+                (turn_info.get("is_hero_turn") and hero_hint_misses >= 2)
+                or hero_hint_misses >= 10
+            ):
+                app.hero_coords = None
+                hero_hint_misses = 0
             note(hero_turn=turn_info.get("is_hero_turn"), action_context=turn_info, dealer=dealer_diagnostics)
             note(pot_reading=pot_diagnostics, hand_identity_reading=identity_diagnostics)
             try:
@@ -1485,6 +1526,11 @@ def run_live(poll_interval: float = POLL_INTERVAL, debug_hands: bool = False):
                     if missing:
                         print(f"Faltam: {'; '.join(missing)}.")
                 uncertain_count += 1
+                if uncertain_count > 1 and is_tty:
+                    sys.stdout.write(
+                        f"\r{C_YELLOW}[MONITORANDO MESA AO VIVO... {uncertain_count} capturas aguardando mão/ação]{C_RESET}   "
+                    )
+                    sys.stdout.flush()
                 finish_cycle("recognition_unconfirmed" if not has_valid_detected or "Desconhecida" in detected_cards else "hand_uncertain")
                 time.sleep(poll_interval)
                 continue
@@ -1517,8 +1563,7 @@ def run_live(poll_interval: float = POLL_INTERVAL, debug_hands: bool = False):
                 time.sleep(poll_interval)
                 continue
 
-            sys.stdout.write("\r" + " " * 75 + "\r")
-            sys.stdout.flush()
+            clear_status_line()
 
             app.num_opponents = observed_opponents if observed_opponents is not None else DEFAULT_NUM_OPPONENTS
 
@@ -1556,8 +1601,7 @@ def run_live(poll_interval: float = POLL_INTERVAL, debug_hands: bool = False):
 
     except KeyboardInterrupt:
         flush_uncertain()
-        sys.stdout.write("\r" + " " * 60 + "\r")
-        sys.stdout.flush()
+        clear_status_line()
         print("\n" + "=" * 83)
         print(f"{C_BOLD}{C_GREEN}[ENCERRADO]{C_RESET} Assistente ao vivo finalizado com sucesso pelo usuário (Ctrl + C).")
         print("MÉTRICAS DA SESSÃO AO VIVO:")
@@ -1569,7 +1613,7 @@ def run_live(poll_interval: float = POLL_INTERVAL, debug_hands: bool = False):
         print(f"  • Ciclos Otimizados por Cache:       {app.total_frames_processed - app.total_recalculations - uncertain}")
         print("=" * 83 + "\n")
     finally:
-        ocr_pool.shutdown(wait=True)
+        ocr_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def main():

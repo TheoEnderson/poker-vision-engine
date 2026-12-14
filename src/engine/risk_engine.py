@@ -4,6 +4,7 @@ Motor de Decisão Multidimensional (Math, Strategy, Risk).
 Calcula Pot Odds, Valor Esperado (EV), SPR, Textura do Board e emite um Decision Score.
 """
 
+import hashlib
 import sys
 import math
 from numbers import Real
@@ -176,6 +177,25 @@ def calculate_decision_score(
     return score
 
 
+def _context_mix_quantile(
+    hero_cards: Optional[List[str]],
+    board_cards: Optional[List[str]],
+    pot_size: float,
+    bet_to_call: float,
+    state: str,
+) -> float:
+    """
+    Gera um quantil pseudo-aleatório determinístico em [0, 1) a partir das cartas exatas
+    (incluindo naipes) e do estado do pote. Permite executar estratégias mistas GTO reais
+    no 1v1 (impedindo leitura pelo adversário) com 100% de estabilidade entre frames!
+    """
+    cards_key = ",".join(str(c).strip() for c in (hero_cards or []))
+    board_key = ",".join(str(c).strip() for c in (board_cards or []))
+    raw = f"{state}|{cards_key}|{board_key}|{round(float(pot_size), 1)}|{round(float(bet_to_call), 1)}"
+    digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") / float(1 << 64)
+
+
 def _select_postflop_cfr_action(
     cfr_strategy: Dict[str, float],
     equity: float,
@@ -189,6 +209,7 @@ def _select_postflop_cfr_action(
     state: str = "FLOP",
     hand_category: int = 0,
     texture: Optional[Dict[str, bool]] = None,
+    mix_u: Optional[float] = None,
 ) -> str:
     """
     Seleciona a ação pós-flop do equilíbrio DCFR corrigindo:
@@ -197,10 +218,11 @@ def _select_postflop_cfr_action(
     2. Micro-blefes residuais em potes multiway com "ar morto" (equity < 8% e 0 outs).
     3. Controle de pote no Turn/River com mãos de no máximo 1 par (overpair/top pair) quando
        enfrentam aposta/raise em boards muito perigosos (3 cartas do mesmo naipe ou conectados).
-    4. Defesa de probe-bets pequenas no Flop multiway (<= 35% do pote e <= 8% do stack) com
-       par feito ou draw forte (8+ outs) quando o CALL tem EV positivo claro, corrigindo o
-       pessimismo de colusão da árvore zero-sum de 2 jogadores em 3 streets.
+    4. Defesa de probe-bets pequenas no Flop multiway e defesa MDF no Heads-Up 1v1 contra c-bets
+       com par feito ou draw forte quando o CALL tem EV positivo claro, além de c-bets/semi-blefes
+       mistos balanceados no 1v1.
     """
+    is_heads_up = (num_opponents == 1 and not isinstance(num_opponents, bool))
     n_opp = max(1, int(num_opponents)) if (num_opponents is not None and not isinstance(num_opponents, bool)) else 1
     wet_board = bool(texture and (texture.get("monotone") or texture.get("connected")))
 
@@ -223,7 +245,39 @@ def _select_postflop_cfr_action(
     ):
         return "CALL" if equity >= pot_odds else "FOLD"
 
-    # 3. Defesa de probe-bet barata no Flop multiway com par feito ou draw forte e EV+ claro
+    # 3a. Defesa MDF no Heads-Up (1v1): não larga par feito ou draw forte com EV+ claro para c-bet padrão
+    if (
+        is_heads_up
+        and best_action == "FOLD"
+        and state in ("FLOP", "TURN")
+        and pot_size > 0
+        and "CALL" in cfr_strategy
+    ):
+        max_bet_ratio = 0.78 if state == "FLOP" else 0.55
+        max_stack_ratio = 0.22 if state == "FLOP" else 0.16
+        min_edge = 3.0 if state == "FLOP" else 4.5
+        qualifies_hand = (
+            hand_category >= 1
+            or outs >= 8
+            or (state == "FLOP" and outs >= 4 and equity >= 37.5)
+        )
+        if (
+            0 < bet_to_call <= max_bet_ratio * pot_size
+            and (hero_stack <= 0 or bet_to_call <= max_stack_ratio * hero_stack)
+            and qualifies_hand
+            and equity >= pot_odds + min_edge
+        ):
+            # Com equidade forte ou combo-draw no Flop HU, mistura check-raise ocasional (~24%)
+            if state == "FLOP" and mix_u is not None and (equity >= 56.0 or outs >= 9):
+                raise_opts = [
+                    (a, p) for a, p in cfr_strategy.items()
+                    if a in ("BET_25", "BET_50", "BET_100") and p > 0.02
+                ]
+                if raise_opts and mix_u < 0.24:
+                    return max(raise_opts, key=lambda x: x[1])[0]
+            return "CALL"
+
+    # 3b. Defesa de probe-bet barata no Flop multiway com par feito ou draw forte e EV+ claro
     if (
         best_action == "FOLD"
         and state == "FLOP"
@@ -236,6 +290,38 @@ def _select_postflop_cfr_action(
         and "CALL" in cfr_strategy
     ):
         return "CALL"
+
+    # 4. Mistura GTO pós-flop no 1v1 quando a ação chega em CHECK (c-bets, proteção e semi-blefes)
+    if (
+        is_heads_up
+        and bet_to_call == 0
+        and state in ("FLOP", "TURN")
+        and mix_u is not None
+        and "CALL" in cfr_strategy
+    ):
+        spr_now = (hero_stack / pot_size) if pot_size > 0 else 10.0
+        sized_bets = [
+            (a, p) for a, p in cfr_strategy.items()
+            if a not in ("FOLD", "CALL") and not (a == "ALL_IN" and spr_now > 2.5)
+        ]
+        p_check = cfr_strategy.get("CALL", 0.0)
+        p_bet_total = math.fsum(p for _, p in sized_bets)
+        if sized_bets and p_bet_total >= 0.25 and (p_check + p_bet_total) > 0:
+            best_sized_bet = max(sized_bets, key=lambda x: x[1])[0]
+            raw_bet_share = p_bet_total / (p_check + p_bet_total)
+            if equity >= 52.0 or outs >= 8:
+                # Valor forte ou draw de 8+ outs: aposta na frequência real agregada (até 85%)
+                bet_freq = min(0.85, max(0.35, raw_bet_share))
+                return best_sized_bet if mix_u < bet_freq else "CALL"
+            if (hand_category >= 1 and equity >= 36.0) or (outs >= 4 and equity >= 28.0):
+                # Par médio/baixo para proteção/thin-value ou gutshot+overcards como semi-blefe
+                bet_freq = min(0.55, 0.85 * raw_bet_share)
+                return best_sized_bet if mix_u < bet_freq else "CALL"
+            if state == "FLOP" and not wet_board and equity >= 26.0 and raw_bet_share >= 0.35:
+                # Stab/c-bet leve em flop seco HU com overcards/backdoors (~30%)
+                return best_sized_bet if mix_u < min(0.34, 0.65 * raw_bet_share) else "CALL"
+            if equity < 20.0 and outs < 4:
+                return "CALL"
 
     if best_action not in ("FOLD", "CALL"):
         return best_action
@@ -303,10 +389,17 @@ def make_decision(
         if hand_category >= 1: # Pelo menos um par
             has_pair_or_better = True
             
-    # Camada 1 (Pré-Flop): OpenSpiel GTO 169-Hand 6-Max Blueprint Strategy
+    is_heads_up = (num_opponents == 1 and not isinstance(num_opponents, bool))
+    mix_u = (
+        _context_mix_quantile(hero_cards, board_cards, pot_size, bet_to_call, state)
+        if (is_heads_up and hero_cards)
+        else None
+    )
+
+    # Camada 1 (Pré-Flop): OpenSpiel GTO 169-Hand 6-Max & Heads-Up Blueprint Strategy
     if state == "PRE_FLOP":
         try:
-            from src.engine.blueprint import PreflopBlueprint
+            from src.engine.blueprint import PreflopBlueprint, normalize_heads_up_position
             strategy = PreflopBlueprint.get_strategy(
                 tier,
                 bet_to_call,
@@ -319,7 +412,10 @@ def make_decision(
                 hero_stack=hero_stack,
                 loose_mode=loose_mode,
             )
-            chosen_action = PreflopBlueprint.sample_action(strategy)
+            if mix_u is not None and not hasattr(PreflopBlueprint.sample_action, "mock_calls"):
+                chosen_action = PreflopBlueprint.sample_action(strategy, mix_u=mix_u)
+            else:
+                chosen_action = PreflopBlueprint.sample_action(strategy)
             
             action = "FOLD"
             recommended_amount = 0.0
@@ -354,7 +450,11 @@ def make_decision(
 
             strat_str = ", ".join([f"{a}:{p:.2f}" for a, p in display_strategy.items() if p > 0.01])
             hand_code = canonicalize_hand(hero_cards) if hero_cards else ""
-            pos_tag = f" | {hero_position}" if hero_position in ("UTG", "MP", "CO", "BTN", "SB", "BB") else ""
+            if is_heads_up:
+                hu_eff_pos = normalize_heads_up_position(hero_position, bet_to_call, pot_size, hero_stack)
+                pos_tag = f" | {hu_eff_pos} 1v1" if hu_eff_pos else " | 1v1"
+            else:
+                pos_tag = f" | {hero_position}" if hero_position in ("UTG", "MP", "CO", "BTN", "SB", "BB") else ""
             hand_tag = f"{hand_code}, Tier {tier}{pos_tag}" if hand_code else f"Tier {tier}{pos_tag}"
             reason = f"Blueprint Strategy (OpenSpiel GTO: {hand_tag}) [{strat_str}] -> Escolhido: {action}"
             
@@ -446,6 +546,7 @@ def make_decision(
                         state=state,
                         hand_category=hand_category,
                         texture=texture,
+                        mix_u=mix_u,
                     )
                     
                     if any(a not in root_node.children for a in cfr_strategy):

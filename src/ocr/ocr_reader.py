@@ -28,6 +28,53 @@ from src.config import (
 last_hero_name_coords: Optional[Tuple[int, int, int, int]] = None
 
 
+def _safe_ocr_string(image: np.ndarray, config: str = "", timeout: float = 1.5) -> str:
+    """Executa image_to_string com timeout explícito para impedir travamento de subprocesso Tesseract."""
+    try:
+        return pytesseract.image_to_string(image, config=config, timeout=timeout) or ""
+    except TypeError:
+        # Compatibilidade com mocks de testes unitários que não aceitam kwarg `timeout`
+        return pytesseract.image_to_string(image, config=config) or ""
+    except Exception:
+        return ""
+
+
+def _safe_ocr_data(image: np.ndarray, timeout: float = 2.0) -> Dict[str, list]:
+    """Executa image_to_data com timeout explícito para impedir bloqueio indefinido em tela cheia."""
+    empty = {"text": [], "left": [], "top": [], "width": [], "height": []}
+    try:
+        res = pytesseract.image_to_data(image, output_type=Output.DICT, timeout=timeout)
+        return res if isinstance(res, dict) and "text" in res else empty
+    except TypeError:
+        res = pytesseract.image_to_data(image, output_type=Output.DICT)
+        return res if isinstance(res, dict) and "text" in res else empty
+    except Exception:
+        return empty
+
+
+def _is_hero_identifier_token(clean_token: str, id_clean: str, distinctive: list) -> bool:
+    """
+    Verifica se um token OCR corresponde ao identificador do Hero sem disparar
+    falsos positivos em palavras longas do terminal sobreposto (ex.: 'investimento',
+    'incremento', 'reconhecimento', 'encerramento' contendo o fragmento 'ment').
+    """
+    if not clean_token:
+        return False
+    alnum = re.sub(r"[^a-z0-9]", "", clean_token.lower())
+    if not alnum:
+        return False
+    if id_clean and id_clean in alnum:
+        return True
+    # Rejeita palavras em português terminadas em -mento/-mentos/-mente vindas do terminal/chat
+    if re.search(r"ment(?:o|os|a|as|e)$", alnum):
+        return False
+    max_part_len = max((len(p) for p in distinctive), default=4)
+    max_allowed_len = max(len(id_clean) + 3, max_part_len + 3)
+    if len(alnum) > max_allowed_len:
+        return False
+    return any(p in alnum for p in distinctive)
+
+
 def _resolve_image_input(image_input: Union[str, Path, np.ndarray]) -> Optional[np.ndarray]:
     """Resolve entrada de imagem permitindo arrays numpy, caminhos absolutos ou relativos (com fallback em samples)."""
     if isinstance(image_input, np.ndarray):
@@ -113,8 +160,8 @@ def _recover_pot_conflict(gray: np.ndarray, readings: list) -> Tuple[Optional[fl
     evidence["number_roi"] = dict(top=y1, left=x1, width=x2-x1, height=y2-y1)
     isolated = cv2.resize(gray[y1:y2, x1:x2], None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
     binary = cv2.threshold(isolated, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
-    raw_text = pytesseract.image_to_string(
-        binary, config=f"--psm 7 -c tessedit_char_whitelist={OCR_WHITELIST_DIGITS}") or ""
+    raw_text = _safe_ocr_string(
+        binary, config=f"--psm 7 -c tessedit_char_whitelist={OCR_WHITELIST_DIGITS}")
     value, status = _parse_pot_reading(raw_text)
     readings.append(dict(method="isolated_otsu", raw_text=raw_text, value=value, status=status))
     token = raw_text.strip()
@@ -190,7 +237,7 @@ def extract_pot(
     tess_config = f"--psm 6 -c tessedit_char_whitelist={OCR_WHITELIST_DIGITS}"
     readings = []
     for method, binary in variants:
-        raw_text = pytesseract.image_to_string(binary, config=tess_config) or ""
+        raw_text = _safe_ocr_string(binary, config=tess_config)
         value, status = _parse_pot_reading(raw_text)
         readings.append(dict(method=method, raw_text=raw_text, value=value, status=status))
 
@@ -412,7 +459,10 @@ def detect_turn_and_bet_to_call(
         btn_crop = panel[by:by + bh, bx:bx + bw]
         gray = cv2.cvtColor(btn_crop, cv2.COLOR_BGR2GRAY)
         _, thresh = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY)
-        text = pytesseract.image_to_string(thresh, config="--psm 6")
+        if int(np.count_nonzero(thresh)) < 20 and int(gray.max()) > 60:
+            # Botão com fade-in/hover (<180 brilho): usa Otsu em 1 única chamada OCR
+            _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        text = _safe_ocr_string(thresh, config="--psm 6", timeout=1.2)
         if parse_action_button_text(text)["is_hero_turn"]:
             texts.append(text.strip())
     raw_text = "\n".join(texts)
@@ -480,22 +530,23 @@ def parse_badge_crop(badge_crop: np.ndarray, require_confirmation: bool = False)
 
     def readings():
         # Mesmas rotas visuais existentes; o modo legado mantém o retorno rápido.
-        yield extract_num(pytesseract.image_to_string(badge_crop))
+        yield extract_num(_safe_ocr_string(badge_crop, timeout=1.0))
         if len(badge_crop.shape) == 3:
             g = cv2.resize(badge_crop[:, :, 1], None, fx=2, fy=2, interpolation=cv2.INTER_LANCZOS4)
-            yield extract_num(pytesseract.image_to_string(g))
+            yield extract_num(_safe_ocr_string(g, timeout=1.0))
 
         bh, bw = badge_crop.shape[:2]
         bottom = badge_crop[int(bh * 0.38):, :]
         bgray = cv2.cvtColor(bottom, cv2.COLOR_BGR2GRAY) if len(bottom.shape) == 3 else bottom
         up = cv2.resize(bgray, None, fx=3, fy=3, interpolation=cv2.INTER_LANCZOS4)
-        for th in [50, 60, 75, 90]:
+        for th in [60, 80]:
             _, b = cv2.threshold(up, th, 255, cv2.THRESH_BINARY)
             pad = cv2.copyMakeBorder(b, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=0)
-            for psm in [6, 7, 11]:
-                txt = pytesseract.image_to_string(
+            for psm in [7, 6]:
+                txt = _safe_ocr_string(
                     pad,
-                    config=f"--psm {psm} -c tessedit_char_whitelist={OCR_WHITELIST_DIGITS}"
+                    config=f"--psm {psm} -c tessedit_char_whitelist={OCR_WHITELIST_DIGITS}",
+                    timeout=1.0,
                 ).strip()
                 yield extract_num(txt)
 
@@ -571,19 +622,20 @@ def extract_hero_stack(
         distinctive = [id_clean]
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    data = pytesseract.image_to_data(gray, output_type=Output.DICT)
+    data = _safe_ocr_data(gray, timeout=2.0)
 
     for i, t in enumerate(data["text"]):
         tx, ty, tw, th = data["left"][i], data["top"][i], data["width"][i], data["height"][i]
-        # Ignora barra superior do navegador e botões de ação na borda inferior
+        # Ignora barra superior, botões inferiores e área inferior-esquerda de chat/terminal sobreposto
         if ty < 0.08 * h or ty > 0.85 * h:
+            continue
+        if w >= 1200 and tx < 0.25 * w and ty > 0.54 * h:
             continue
         clean = re.sub(r"[^a-zA-Z0-9_]", "", t).lower()
         if "aumento" in clean or "fold" in clean or "check" in clean:
             continue
 
-        is_hero_token = (id_clean and id_clean in clean) or any(p in clean for p in distinctive)
-        if is_hero_token:
+        if _is_hero_identifier_token(clean, id_clean, distinctive):
             bx1 = max(0, tx - int(55 * scale))
             bx2 = min(w, tx + tw + int(60 * scale))
             by1 = max(0, ty - int(15 * scale))
@@ -735,12 +787,17 @@ def extract_hero_position(image_path_or_frame: Union[str, Path, np.ndarray], ver
         if not distinctive and id_clean:
             distinctive = [id_clean]
 
-        data = pytesseract.image_to_data(gray, output_type=Output.DICT)
+        data = _safe_ocr_data(gray, timeout=2.0)
         for i, text in enumerate(data["text"]):
+            tx, ty = data["left"][i], data["top"][i]
+            if ty < 0.08 * h or ty > 0.85 * h:
+                continue
+            if w >= 1200 and tx < 0.25 * w and ty > 0.54 * h:
+                continue
             clean = re.sub(r"[^a-zA-Z0-9_]", "", text).lower()
             if "aumento" in clean or "fold" in clean or "check" in clean:
                 continue
-            if (id_clean and id_clean in clean) or any(p in clean for p in distinctive):
+            if _is_hero_identifier_token(clean, id_clean, distinctive):
                 center_hx = data["left"][i] + data["width"][i] // 2
                 center_hy = data["top"][i] + data["height"][i] // 2
                 hero_angle = math.degrees(math.atan2(center_hy - cy, center_hx - cx))
